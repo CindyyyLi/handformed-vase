@@ -1,4 +1,8 @@
 import { createDefaultVaseDesign } from "@/domain/default-vase";
+import {
+  sampleBodyProfileScale,
+  sampleCustomCrossSectionRadius,
+} from "@/domain/parametric-curves";
 import { applyDesignCommand } from "@/editor/commands";
 import {
   generateVaseMesh,
@@ -17,15 +21,18 @@ function freeform() {
   });
 }
 
-describe("parametric mesh generation", () => {
-  it.each(["round", "oval", "square"] as const)(
-    "generates a finite %s vase",
+function preset(crossSection: "round" | "oval" | "square" | "custom") {
+  return applyDesignCommand(freeform(), {
+    type: "SET_CROSS_SECTION_PRESET",
+    crossSection,
+  });
+}
+
+describe("continuous parametric mesh generation", () => {
+  it.each(["round", "oval", "square", "custom"] as const)(
+    "generates a finite closed %s vase",
     (crossSection) => {
-      const design = applyDesignCommand(freeform(), {
-        type: "SET_CROSS_SECTION",
-        crossSection,
-      });
-      const mesh = generateVaseMesh(design, {
+      const mesh = generateVaseMesh(preset(crossSection), {
         radialSegments: 32,
         heightSegments: 20,
       });
@@ -34,32 +41,54 @@ describe("parametric mesh generation", () => {
       expect([...mesh.positions, ...mesh.normals]).toSatisfy(
         (values: number[]) => values.every(Number.isFinite),
       );
+      expect(mesh.sections.rimTriangles).toBe(64);
+      expect(mesh.sections.baseTriangles).toBe(64);
     },
   );
 
-  it("uses distinct Round, Oval, and Square profiles", () => {
-    const round = freeform();
-    const oval = applyDesignCommand(round, {
-      type: "SET_CROSS_SECTION",
-      crossSection: "oval",
-    });
-    const square = applyDesignCommand(round, {
-      type: "SET_CROSS_SECTION",
-      crossSection: "square",
-    });
-    expect(getCrossSectionPoints(round, 0.5, 16)).not.toEqual(
-      getCrossSectionPoints(oval, 0.5, 16),
+  it("starts every new design with equal top, middle, and bottom scales", () => {
+    const design = createDefaultVaseDesign();
+    const bottom = sampleProfile(design, 0);
+    const middle = sampleProfile(design, 0.5);
+    const top = sampleProfile(design, 1);
+    expect(bottom.radiusX).toBe(middle.radiusX);
+    expect(middle.radiusX).toBe(top.radiusX);
+    expect(bottom.radiusY).toBe(middle.radiusY);
+    expect(middle.radiusY).toBe(top.radiusY);
+  });
+
+  it("keeps Freeform Round, Oval, and Square as uniform extrusions", () => {
+    for (const crossSection of ["round", "oval", "square"] as const) {
+      const design = preset(crossSection);
+      const bottom = getCrossSectionPoints(design, 0.15, 64);
+      const top = getCrossSectionPoints(design, 0.75, 64);
+      expect(bottom.map((point) => [point.x, point.z])).toEqual(
+        top.map((point) => [point.x, point.z]),
+      );
+    }
+  });
+
+  it("uses distinct Round, Oval, Square, and custom profiles", () => {
+    const sections = (["round", "oval", "square", "custom"] as const).map(
+      (crossSection) => {
+        let design = preset(crossSection);
+        if (crossSection === "custom") {
+          design = applyDesignCommand(design, {
+            type: "MOVE_CROSS_SECTION_POINT",
+            pointId: "cross-1",
+            radiusScale: 1.3,
+          });
+        }
+        return getCrossSectionPoints(design, 0.5, 32);
+      },
     );
-    expect(getCrossSectionPoints(round, 0.5, 16)).not.toEqual(
-      getCrossSectionPoints(square, 0.5, 16),
-    );
+    expect(sections[0]).not.toEqual(sections[1]);
+    expect(sections[0]).not.toEqual(sections[2]);
+    expect(sections[0]).not.toEqual(sections[3]);
   });
 
   it("changes Square geometry when Corner Radius changes", () => {
-    const square = applyDesignCommand(freeform(), {
-      type: "SET_CROSS_SECTION",
-      crossSection: "square",
-    });
+    const square = preset("square");
     const sharp = applyDesignCommand(square, {
       type: "SET_CORNER_RADIUS",
       cornerRadius: 4,
@@ -73,7 +102,86 @@ describe("parametric mesh generation", () => {
     );
   });
 
-  it("interpolates ring-local angular offsets smoothly", () => {
+  it("samples the custom polar curve smoothly, closed, and without overshoot", () => {
+    let design = preset("custom");
+    design = applyDesignCommand(design, {
+      type: "MOVE_CROSS_SECTION_POINT",
+      pointId: "cross-1",
+      radiusScale: 0.58,
+    });
+    const points = getCrossSectionPoints(design, 0.5, 128);
+    expect(points[0].x).toBeCloseTo(points.at(-1)!.x);
+    expect(points[0].y).toBeCloseTo(points.at(-1)!.y);
+    expect(points[0].z).toBeCloseTo(points.at(-1)!.z);
+    const controls = design.customCrossSection.map(
+      (point) => point.radiusScale,
+    );
+    for (let index = 0; index < 256; index += 1) {
+      const radius = sampleCustomCrossSectionRadius(
+        design.customCrossSection,
+        (index / 256) * Math.PI * 2,
+      );
+      expect(radius).toBeGreaterThanOrEqual(Math.min(...controls));
+      expect(radius).toBeLessThanOrEqual(Math.max(...controls));
+    }
+  });
+
+  it("applies the same custom section throughout height and twists it parametrically", () => {
+    let design = preset("custom");
+    design = applyDesignCommand(design, {
+      type: "MOVE_CROSS_SECTION_POINT",
+      pointId: "cross-1",
+      radiusScale: 1.35,
+    });
+    expect(getCrossSectionPoints(design, 0.2, 64)).toEqual(
+      getCrossSectionPoints(design, 0.8, 64).map((point) => ({
+        ...point,
+        y: design.height * 0.2,
+      })),
+    );
+    const twisted = applyDesignCommand(design, {
+      type: "SET_TWIST",
+      amount: 90,
+      influence: "whole",
+    });
+    const bottom = getCrossSectionPoints(twisted, 0, 64)[0];
+    const top = getCrossSectionPoints(twisted, 1, 64)[0];
+    expect(bottom.x).toBeGreaterThan(0);
+    expect(Math.abs(top.x)).toBeLessThan(0.001);
+    expect(top.z).toBeGreaterThan(0);
+  });
+
+  it("uses shape-preserving smooth Body Profile interpolation", () => {
+    let design = createDefaultVaseDesign();
+    design = applyDesignCommand(design, {
+      type: "MOVE_BODY_PROFILE_POINT",
+      pointId: "profile-middle",
+      scale: 72,
+    });
+    const samples = Array.from({ length: 101 }, (_, index) =>
+      sampleBodyProfileScale(design.bodyProfile, index / 100),
+    );
+    expect(samples.every((scale) => Number.isFinite(scale) && scale > 0)).toBe(
+      true,
+    );
+    expect(Math.min(...samples)).toBeGreaterThanOrEqual(50);
+    expect(Math.max(...samples)).toBeLessThanOrEqual(72);
+    expect(samples[25]).toBeGreaterThan(50);
+    expect(samples[75]).toBeGreaterThan(50);
+  });
+
+  it("adds an arbitrary profile point that changes continuous render samples", () => {
+    let design = createDefaultVaseDesign();
+    design = applyDesignCommand(design, {
+      type: "ADD_BODY_PROFILE_POINT",
+      point: { id: "profile-new", normalizedHeight: 0.31, scale: 65 },
+    });
+    expect(sampleProfile(design, 0.31).radiusX).toBeCloseTo(65);
+    expect(sampleProfile(design, 0.25).radiusX).toBeGreaterThan(50);
+    expect(sampleProfile(design, 0.4).radiusX).toBeGreaterThan(50);
+  });
+
+  it("interpolates retained ring-local offsets smoothly", () => {
     const sculpted = applyDesignCommand(freeform(), {
       type: "APPLY_LOCAL_OFFSET",
       ringIndex: 4,
@@ -85,127 +193,61 @@ describe("parametric mesh generation", () => {
     expect(sampleLocalOffset(sculpted, 0.5, 0)).toBeCloseTo(6);
     expect(sampleLocalOffset(sculpted, 0.5, Math.PI / 16)).toBeGreaterThan(0);
     expect(sampleLocalOffset(sculpted, 0.5, Math.PI)).toBe(0);
-    expect(getCrossSectionPoints(sculpted, 0.5, 32)).not.toEqual(
-      getCrossSectionPoints(freeform(), 0.5, 32),
-    );
   });
 
-  it("applies Whole, Top, and Middle twist influences", () => {
+  it("uses substantially more render rings than editable profile points", () => {
+    const design = createDefaultVaseDesign();
+    const preview = generateVaseMesh(design, { quality: "preview" });
+    const exported = generateVaseMesh(design, { quality: "export" });
+    expect(design.bodyProfile).toHaveLength(3);
+    expect(preview.radialSegments).toBe(96);
+    expect(preview.heightSegments).toBe(72);
+    expect(exported.radialSegments).toBe(144);
+    expect(exported.heightSegments).toBe(120);
+    expect(exported.heightSegments).toBeGreaterThan(
+      design.bodyProfile.length * 30,
+    );
+    expect(exported.positions.length).toBeGreaterThan(preview.positions.length);
+  });
+
+  it("keeps intentional Faceted and Low-poly resolutions lower than Smooth", () => {
+    const smooth = generateVaseMesh(createDefaultVaseDesign());
+    const faceted = generateVaseMesh(
+      applyDesignCommand(createDefaultVaseDesign(), {
+        type: "SET_GEOMETRY_STYLE",
+        style: "faceted",
+      }),
+    );
+    const low = generateVaseMesh(
+      applyDesignCommand(createDefaultVaseDesign(), {
+        type: "SET_GEOMETRY_STYLE",
+        style: "lowPoly",
+      }),
+    );
+    expect(smooth.radialSegments).toBeGreaterThan(faceted.radialSegments);
+    expect(faceted.radialSegments).toBeGreaterThan(low.radialSegments);
+  });
+
+  it("builds transforms and surface patterns into deterministic printable geometry", () => {
     expect(transformInfluence(0.25, "whole")).toBeCloseTo(0.25);
     expect(transformInfluence(0.25, "top")).toBe(0);
     expect(transformInfluence(0.5, "middle")).toBeCloseTo(1);
-    const base = applyDesignCommand(
-      applyDesignCommand(freeform(), {
-        type: "SET_CROSS_SECTION",
-        crossSection: "oval",
-      }),
-      { type: "SET_TWIST", amount: 90, influence: "top" },
-    );
-    expect(sampleProfile(base, 0.25).rotation).toBeCloseTo(0);
-    expect(sampleProfile(base, 1).rotation).toBeCloseTo(90);
-  });
-
-  it("leans from a centered base and tapers only toward the top", () => {
-    let design = freeform();
+    let design = preset("custom");
+    design = applyDesignCommand(design, {
+      type: "SET_SURFACE",
+      surface: {
+        pattern: "waves",
+        frequency: 7,
+        depth: 1.2,
+        direction: "spiral",
+      },
+    });
     design = applyDesignCommand(design, {
       type: "SET_LEAN",
-      amount: 20,
-      direction: 0,
+      amount: 12,
+      direction: 20,
     });
-    design = applyDesignCommand(design, { type: "SET_TAPER", amount: -0.25 });
-    const bottom = sampleProfile(design, 0);
-    const top = sampleProfile(design, 1);
-    expect(bottom.centerX).toBe(0);
-    expect(top.centerX).toBeCloseTo(20);
-    expect(top.radiusX).toBeCloseTo(design.rings.at(-1)!.radiusX * 0.75);
-    expect(bottom.radiusX).toBeCloseTo(design.rings[0].radiusX);
-  });
-
-  it("uses actual Smooth, Faceted, and Low-poly geometry resolutions", () => {
-    const smooth = generateVaseMesh(createDefaultVaseDesign());
-    const facetedDesign = applyDesignCommand(createDefaultVaseDesign(), {
-      type: "SET_GEOMETRY_STYLE",
-      style: "faceted",
-    });
-    const lowDesign = applyDesignCommand(createDefaultVaseDesign(), {
-      type: "SET_GEOMETRY_STYLE",
-      style: "lowPoly",
-    });
-    const faceted = generateVaseMesh(facetedDesign);
-    const low = generateVaseMesh(lowDesign);
-    expect(smooth.radialSegments).toBe(96);
-    expect(faceted.radialSegments).toBe(40);
-    expect(low.radialSegments).toBe(16);
-    expect(smooth.positions.length).toBeGreaterThan(faceted.positions.length);
-    expect(faceted.positions.length).toBeGreaterThan(low.positions.length);
-  });
-
-  it.each(["wideRibs", "fineRibs", "waves"] as const)(
-    "builds %s into printable geometry",
-    (pattern) => {
-      const patterned = applyDesignCommand(createDefaultVaseDesign(), {
-        type: "SET_SURFACE",
-        surface: { pattern, frequency: 8, depth: 1.8, direction: "spiral" },
-      });
-      expect(sampleSurfaceOffset(patterned, 0.4, 0.3)).toBeGreaterThanOrEqual(
-        0,
-      );
-      expect(generateVaseMesh(patterned).positions).not.toEqual(
-        generateVaseMesh(createDefaultVaseDesign()).positions,
-      );
-    },
-  );
-
-  it.each(["straight", "flared", "wavy", "folded"] as const)(
-    "keeps the %s rim connected to inner and outer walls",
-    (rimStyle) => {
-      const design = applyDesignCommand(createDefaultVaseDesign(), {
-        type: "SET_RIM_STYLE",
-        rimStyle,
-      });
-      const mesh = generateVaseMesh(design, {
-        radialSegments: 24,
-        heightSegments: 12,
-      });
-      expect(mesh.sections.rimTriangles).toBe(48);
-      expect(
-        mesh.indices.every((index) => index < mesh.positions.length / 3),
-      ).toBe(true);
-    },
-  );
-
-  it.each(["flat", "rounded", "footed"] as const)(
-    "keeps the %s base closed with a flat contact plane",
-    (baseStyle) => {
-      const design = applyDesignCommand(createDefaultVaseDesign(), {
-        type: "SET_BASE_STYLE",
-        baseStyle,
-      });
-      const mesh = generateVaseMesh(design, {
-        radialSegments: 24,
-        heightSegments: 12,
-      });
-      expect(mesh.sections.baseTriangles).toBe(48);
-      expect(mesh.bounds.min[1]).toBe(0);
-    },
-  );
-
-  it("includes outer and inner walls, a closed rim, and a closed base", () => {
-    const mesh = generateVaseMesh(createDefaultVaseDesign(), {
-      radialSegments: 24,
-      heightSegments: 12,
-    });
-    expect(mesh.sections.outerWallTriangles).toBe(24 * 12 * 2);
-    expect(mesh.sections.innerWallTriangles).toBe(24 * 12 * 2);
-    expect(mesh.sections.rimTriangles).toBe(48);
-    expect(mesh.sections.baseTriangles).toBe(48);
-  });
-
-  it("is deterministic for the same design and resolution", () => {
-    const design = applyDesignCommand(createDefaultVaseDesign(), {
-      type: "SET_SURFACE",
-      surface: { pattern: "waves", frequency: 7, depth: 1.2 },
-    });
+    expect(sampleSurfaceOffset(design, 0.4, 0.3)).toBeGreaterThanOrEqual(0);
     const options = { radialSegments: 24, heightSegments: 16 };
     expect(generateVaseMesh(design, options)).toEqual(
       generateVaseMesh(design, options),

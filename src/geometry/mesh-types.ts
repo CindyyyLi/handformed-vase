@@ -1,6 +1,7 @@
 export interface MeshGenerationOptions {
   radialSegments?: number;
   heightSegments?: number;
+  quality?: "preview" | "export";
 }
 
 export interface MeshBounds {

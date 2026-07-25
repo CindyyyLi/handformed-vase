@@ -1,26 +1,38 @@
 import {
+  createCircularCrossSectionPoints,
   createLocalOffsets,
   SCHEMA_VERSION,
   type VaseDesign,
   vaseDesignSchema,
 } from "./vase-design";
 
-const radii = [42, 45, 49, 53, 55, 52, 47, 42, 39];
+const DEFAULT_BODY_SCALE = 50;
+const LOCAL_RING_COUNT = 9;
 
 export function createDefaultVaseDesign(): VaseDesign {
   return vaseDesignSchema.parse({
     schemaVersion: SCHEMA_VERSION,
     mode: "wheel",
     height: 200,
-    maxWidth: 110,
+    maxWidth: DEFAULT_BODY_SCALE * 2,
     wallThickness: 2.8,
     baseThickness: 4,
     crossSection: "round",
     cornerRadius: 9,
-    rings: radii.map((radius, index) => ({
-      normalizedHeight: index / (radii.length - 1),
-      radiusX: radius,
-      radiusY: radius,
+    bodyProfile: [
+      { id: "profile-bottom", normalizedHeight: 0, scale: DEFAULT_BODY_SCALE },
+      {
+        id: "profile-middle",
+        normalizedHeight: 0.5,
+        scale: DEFAULT_BODY_SCALE,
+      },
+      { id: "profile-top", normalizedHeight: 1, scale: DEFAULT_BODY_SCALE },
+    ],
+    customCrossSection: createCircularCrossSectionPoints(),
+    rings: Array.from({ length: LOCAL_RING_COUNT }, (_, index) => ({
+      normalizedHeight: index / (LOCAL_RING_COUNT - 1),
+      radiusX: DEFAULT_BODY_SCALE,
+      radiusY: DEFAULT_BODY_SCALE,
       centerX: 0,
       centerY: 0,
       rotation: 0,

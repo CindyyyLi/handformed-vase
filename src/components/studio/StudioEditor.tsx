@@ -4,10 +4,16 @@ import { meshToAsciiStl } from "@/export/stl";
 import { generateVaseMesh } from "@/geometry/vase-mesh";
 import { createEditorInputAdapter } from "@/input/editor-input";
 import { useEditorStore } from "@/store/editor-store";
-import { useEffect, useMemo, useState } from "react";
+import {
+  applyDesignCommand,
+  type DesignCommand,
+  type EditorCommand,
+} from "@/editor/commands";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { BodyProfileEditor } from "./BodyProfileEditor";
 import { PrintPanel } from "./PrintPanel";
 import { RingEditor } from "./RingEditor";
-import { StepPanel, type BandScope, type ShapeTool } from "./StepPanel";
+import { StepPanel, type ShapeTool } from "./StepPanel";
 import { STUDIO_STEPS, StudioHeader, type StudioStep } from "./StudioHeader";
 import { VaseViewport, type SurfaceRegion } from "./VaseViewport";
 
@@ -45,6 +51,7 @@ export function StudioEditor() {
     falloff,
     angularFalloff,
     isInitialized,
+    loadNotice,
     dispatch,
     selectRing,
     selectSector,
@@ -59,12 +66,38 @@ export function StudioEditor() {
   );
   const [saved, setSaved] = useState(false);
   const [activeStep, setActiveStep] = useState<StudioStep>("base");
-  const [shapeTool, setShapeTool] = useState<ShapeTool>("band");
-  const [bandScope, setBandScope] = useState<BandScope>("all");
+  const [shapeTool, setShapeTool] = useState<ShapeTool>("profile");
+  const [previewCommand, setPreviewCommand] = useState<DesignCommand | null>(
+    null,
+  );
+  const [selectedProfilePointId, setSelectedProfilePointId] = useState<
+    string | null
+  >("profile-middle");
 
   useEffect(() => {
     loadLocally();
   }, [loadLocally]);
+
+  const effectiveSelectedProfilePointId = design.bodyProfile.some(
+    (point) => point.id === selectedProfilePointId,
+  )
+    ? selectedProfilePointId
+    : (design.bodyProfile[Math.floor(design.bodyProfile.length / 2)]?.id ??
+      null);
+
+  const previewDesign = useMemo(
+    () =>
+      previewCommand ? applyDesignCommand(design, previewCommand) : design,
+    [design, previewCommand],
+  );
+
+  const commitCommand = useCallback(
+    (command: EditorCommand) => {
+      setPreviewCommand(null);
+      adapter.emit(command);
+    },
+    [adapter],
+  );
 
   const handleSave = () => {
     const success = saveLocally();
@@ -89,8 +122,9 @@ export function StudioEditor() {
   const handleReset = () => {
     adapter.emit({ type: "RESET_DESIGN" });
     setActiveStep("base");
-    setShapeTool("band");
-    setBandScope("all");
+    setShapeTool("profile");
+    setPreviewCommand(null);
+    setSelectedProfilePointId("profile-middle");
   };
 
   const activeIndex = STUDIO_STEPS.indexOf(activeStep);
@@ -100,14 +134,13 @@ export function StudioEditor() {
       ? STUDIO_STEPS[activeIndex + 1]
       : null;
   const effectiveShapeTool: ShapeTool =
-    design.mode === "wheel" && shapeTool === "point" ? "band" : shapeTool;
+    design.mode === "wheel" && shapeTool === "point" ? "profile" : shapeTool;
   const viewportTool: ShapeTool =
     activeStep === "shape" ? effectiveShapeTool : "orbit";
   const localEditing =
     activeStep === "shape" &&
     design.mode === "freeform" &&
-    (effectiveShapeTool === "point" ||
-      (effectiveShapeTool === "band" && bandScope === "current"));
+    effectiveShapeTool === "point";
 
   const handleSelectRegion = (region: SurfaceRegion) => {
     selectRing(region.ringIndex);
@@ -120,6 +153,11 @@ export function StudioEditor() {
       data-ready={isInitialized}
       data-testid="studio-app"
     >
+      {loadNotice ? (
+        <div className="persistence-notice" data-testid="persistence-notice">
+          {loadNotice}
+        </div>
+      ) : null}
       <StudioHeader
         activeStep={activeStep}
         canRedo={future.length > 0}
@@ -133,12 +171,11 @@ export function StudioEditor() {
       />
       <div className="studio-workspace">
         <StepPanel
-          bandScope={bandScope}
-          design={design}
-          emit={adapter.emit}
+          design={previewDesign}
+          emit={commitCommand}
           onBackToEdit={() => setActiveStep("finish")}
-          onBandScopeChange={setBandScope}
           onExport={handleExport}
+          onPreview={setPreviewCommand}
           onSave={handleSave}
           onShapeToolChange={setShapeTool}
           shapeTool={effectiveShapeTool}
@@ -147,7 +184,7 @@ export function StudioEditor() {
         />
         <section className="studio-center" aria-label="3D vase editor">
           <VaseViewport
-            design={design}
+            design={previewDesign}
             localEditing={localEditing}
             onApplyPoint={(region, radialDelta) =>
               adapter.emit({
@@ -160,18 +197,28 @@ export function StudioEditor() {
             }
             onSelectRegion={handleSelectRegion}
             onSelectRing={selectRing}
+            onCommit={commitCommand}
+            onPreview={setPreviewCommand}
+            onSelectProfilePoint={setSelectedProfilePointId}
             reviewMode={activeStep === "review"}
+            selectedProfilePointId={effectiveSelectedProfilePointId}
             selectedRing={selectedRing}
             selectedSector={selectedSector}
             shapeTool={viewportTool}
           />
           <div className="studio-bottom">
-            {activeStep === "shape" ? (
+            {activeStep === "shape" && effectiveShapeTool === "profile" ? (
+              <BodyProfileEditor
+                design={previewDesign}
+                emit={commitCommand}
+                onSelectPoint={setSelectedProfilePointId}
+                selectedPointId={effectiveSelectedProfilePointId}
+              />
+            ) : activeStep === "shape" ? (
               <RingEditor
                 angularFalloff={angularFalloff}
-                bandScope={bandScope}
-                design={design}
-                emit={adapter.emit}
+                design={previewDesign}
+                emit={commitCommand}
                 falloff={falloff}
                 onAngularFalloffChange={setAngularFalloff}
                 onFalloffChange={setFalloff}

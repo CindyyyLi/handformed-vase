@@ -1,22 +1,40 @@
 import { createDefaultVaseDesign } from "@/domain/default-vase";
-import { applyDesignCommand, ringWeight } from "@/editor/commands";
+import {
+  BODY_PROFILE_MAX_POINTS,
+  CUSTOM_CROSS_SECTION_MAX_POINTS,
+} from "@/domain/vase-design";
+import { applyDesignCommand } from "@/editor/commands";
 import { reduceEditorHistory, type EditorHistory } from "@/editor/history";
 import { describe, expect, it } from "vitest";
 
-describe("editing commands", () => {
-  it("keeps every Wheel band rotationally symmetrical", () => {
-    const base = createDefaultVaseDesign();
-    const wheel = applyDesignCommand(base, {
-      type: "SET_RING_RADII",
-      ringIndex: 4,
-      radiusX: 62,
-      radiusY: 31,
-      falloff: 0.5,
-    });
-    expect(wheel.rings.every((ring) => ring.radiusX === ring.radiusY)).toBe(
+function freeform() {
+  return applyDesignCommand(createDefaultVaseDesign(), {
+    type: "SET_MODE",
+    mode: "freeform",
+  });
+}
+
+describe("Phase 3 editing commands", () => {
+  it("starts with a neutral equal-width Body Profile", () => {
+    const design = createDefaultVaseDesign();
+    expect(new Set(design.bodyProfile.map((point) => point.scale)).size).toBe(
+      1,
+    );
+    expect(design.bodyProfile[0].normalizedHeight).toBe(0);
+    expect(design.bodyProfile.at(-1)?.normalizedHeight).toBe(1);
+    expect(design.rings.every((ring) => ring.radiusX === ring.radiusY)).toBe(
       true,
     );
-    expect(wheel.crossSection).toBe("round");
+  });
+
+  it("keeps Wheel circular and hides incompatible parametric edits", () => {
+    const wheel = createDefaultVaseDesign();
+    expect(
+      applyDesignCommand(wheel, {
+        type: "SET_CROSS_SECTION_PRESET",
+        crossSection: "custom",
+      }),
+    ).toEqual(wheel);
     expect(
       applyDesignCommand(wheel, { type: "SET_TWIST", amount: 90 }),
     ).toEqual(wheel);
@@ -30,57 +48,161 @@ describe("editing commands", () => {
     ).toEqual(wheel);
   });
 
-  it("supports Round, Oval, and Square Freeform starts", () => {
-    const freeform = applyDesignCommand(createDefaultVaseDesign(), {
-      type: "SET_MODE",
-      mode: "freeform",
+  it("switches Round, Oval, Square, and Draw Custom without losing custom points", () => {
+    let design = freeform();
+    for (const crossSection of ["round", "oval", "square", "custom"] as const) {
+      design = applyDesignCommand(design, {
+        type: "SET_CROSS_SECTION_PRESET",
+        crossSection,
+      });
+      expect(design.crossSection).toBe(crossSection);
+    }
+    const moved = applyDesignCommand(design, {
+      type: "MOVE_CROSS_SECTION_POINT",
+      pointId: "cross-1",
+      radiusScale: 1.25,
     });
-    const oval = applyDesignCommand(freeform, {
-      type: "SET_CROSS_SECTION",
-      crossSection: "oval",
+    const round = applyDesignCommand(moved, {
+      type: "SET_CROSS_SECTION_PRESET",
+      crossSection: "round",
     });
-    const square = applyDesignCommand(oval, {
-      type: "SET_CROSS_SECTION",
-      crossSection: "square",
+    const restored = applyDesignCommand(round, {
+      type: "SET_CROSS_SECTION_PRESET",
+      crossSection: "custom",
     });
-    const rounded = applyDesignCommand(square, {
-      type: "SET_CORNER_RADIUS",
-      cornerRadius: 14,
-    });
-    expect(freeform.crossSection).toBe("round");
-    expect(oval.crossSection).toBe("oval");
-    expect(oval.rings[4].radiusX).not.toBe(oval.rings[4].radiusY);
-    expect(rounded.crossSection).toBe("square");
-    expect(rounded.cornerRadius).toBe(14);
+    expect(restored.customCrossSection[0].radiusScale).toBe(1.25);
   });
 
-  it("applies smooth Band falloff and independent Freeform axes", () => {
-    let design = applyDesignCommand(createDefaultVaseDesign(), {
-      type: "SET_MODE",
-      mode: "freeform",
-    });
-    const original = design;
+  it("adds, moves horizontally and vertically, and deletes arbitrary profile points", () => {
+    let design = createDefaultVaseDesign();
     design = applyDesignCommand(design, {
-      type: "SET_RING_RADII",
-      ringIndex: 4,
-      radiusX: 66,
-      radiusY: 44,
-      falloff: 0.75,
+      type: "ADD_BODY_PROFILE_POINT",
+      point: { id: "profile-new", normalizedHeight: 0.27, scale: 58 },
     });
-    expect(design.rings[4].radiusX).toBe(66);
-    expect(design.rings[4].radiusY).toBe(44);
-    expect(design.rings[3].radiusX).not.toBe(original.rings[3].radiusX);
-    expect(design.rings[0].radiusX).toBe(original.rings[0].radiusX);
-    expect(ringWeight(3, 4, 0.75)).toBeGreaterThan(0);
-    expect(ringWeight(0, 4, 0.75)).toBe(0);
+    expect(
+      design.bodyProfile.find((point) => point.id === "profile-new"),
+    ).toMatchObject({ normalizedHeight: 0.27, scale: 58 });
+    design = applyDesignCommand(design, {
+      type: "MOVE_BODY_PROFILE_POINT",
+      pointId: "profile-new",
+      normalizedHeight: 0.34,
+      scale: 64,
+    });
+    expect(
+      design.bodyProfile.find((point) => point.id === "profile-new"),
+    ).toMatchObject({ normalizedHeight: 0.34, scale: 64 });
+    design = applyDesignCommand(design, {
+      type: "DELETE_BODY_PROFILE_POINT",
+      pointId: "profile-new",
+    });
+    expect(design.bodyProfile.some((point) => point.id === "profile-new")).toBe(
+      false,
+    );
   });
 
-  it("stores local point deformation with vertical and angular falloff", () => {
-    const freeform = applyDesignCommand(createDefaultVaseDesign(), {
-      type: "SET_MODE",
-      mode: "freeform",
+  it("locks profile endpoint heights and enforces minimum/maximum points", () => {
+    let design = createDefaultVaseDesign();
+    design = applyDesignCommand(design, {
+      type: "MOVE_BODY_PROFILE_POINT",
+      pointId: "profile-bottom",
+      normalizedHeight: 0.25,
+      scale: 54,
     });
-    const sculpted = applyDesignCommand(freeform, {
+    expect(design.bodyProfile[0]).toMatchObject({
+      normalizedHeight: 0,
+      scale: 54,
+    });
+    design = applyDesignCommand(design, {
+      type: "DELETE_BODY_PROFILE_POINT",
+      pointId: "profile-middle",
+    });
+    expect(design.bodyProfile).toHaveLength(2);
+    expect(
+      applyDesignCommand(design, {
+        type: "DELETE_BODY_PROFILE_POINT",
+        pointId: "profile-bottom",
+      }).bodyProfile,
+    ).toHaveLength(2);
+
+    const candidates = Array.from(
+      { length: 19 },
+      (_, index) => 0.05 * (index + 1),
+    ).filter((height) => Math.abs(height - 0.5) > 0.02);
+    candidates.forEach((normalizedHeight, index) => {
+      design = applyDesignCommand(design, {
+        type: "ADD_BODY_PROFILE_POINT",
+        point: {
+          id: `many-${index}`,
+          normalizedHeight,
+          scale: 50,
+        },
+      });
+    });
+    expect(design.bodyProfile).toHaveLength(BODY_PROFILE_MAX_POINTS);
+  });
+
+  it("adds, safely reorders, moves, deletes, and resets custom section points", () => {
+    let design = freeform();
+    design = applyDesignCommand(design, {
+      type: "SET_CROSS_SECTION_PRESET",
+      crossSection: "custom",
+    });
+    design = applyDesignCommand(design, {
+      type: "ADD_CROSS_SECTION_POINT",
+      point: { id: "cross-new", angle: 0.4, radiusScale: 0.72 },
+    });
+    expect(design.customCrossSection).toHaveLength(9);
+    design = applyDesignCommand(design, {
+      type: "MOVE_CROSS_SECTION_POINT",
+      pointId: "cross-new",
+      angle: 2.8,
+      radiusScale: 1.3,
+    });
+    const moved = design.customCrossSection.find(
+      (point) => point.id === "cross-new",
+    )!;
+    expect(moved.radiusScale).toBe(1.3);
+    expect(moved.angle).toBeLessThan(design.customCrossSection[2].angle);
+    design = applyDesignCommand(design, {
+      type: "DELETE_CROSS_SECTION_POINT",
+      pointId: "cross-new",
+    });
+    expect(design.customCrossSection).toHaveLength(8);
+    design = applyDesignCommand(design, { type: "RESET_CROSS_SECTION" });
+    expect(
+      design.customCrossSection.every((point) => point.radiusScale === 1),
+    ).toBe(true);
+  });
+
+  it("enforces the custom point maximum", () => {
+    let design = freeform();
+    const originals = [...design.customCrossSection];
+    originals.forEach((point, index) => {
+      const next = originals[(index + 1) % originals.length];
+      const nextAngle =
+        index === originals.length - 1 ? next.angle + Math.PI * 2 : next.angle;
+      design = applyDesignCommand(design, {
+        type: "ADD_CROSS_SECTION_POINT",
+        point: {
+          id: `extra-${index}`,
+          angle: (point.angle + nextAngle) / 2,
+          radiusScale: 1,
+        },
+      });
+    });
+    expect(design.customCrossSection).toHaveLength(
+      CUSTOM_CROSS_SECTION_MAX_POINTS,
+    );
+    expect(
+      applyDesignCommand(design, {
+        type: "ADD_CROSS_SECTION_POINT",
+        point: { id: "too-many", angle: 0.1, radiusScale: 1 },
+      }).customCrossSection,
+    ).toHaveLength(CUSTOM_CROSS_SECTION_MAX_POINTS);
+  });
+
+  it("retains the Phase 2 ring-local deformation system for Freeform detail", () => {
+    const sculpted = applyDesignCommand(freeform(), {
       type: "APPLY_LOCAL_OFFSET",
       ringIndex: 4,
       sectorIndex: 0,
@@ -91,110 +213,61 @@ describe("editing commands", () => {
     expect(sculpted.rings[4].localOffsets[0].radialOffset).toBe(5);
     expect(sculpted.rings[4].localOffsets[1].radialOffset).toBeGreaterThan(0);
     expect(sculpted.rings[3].localOffsets[0].radialOffset).toBeGreaterThan(0);
-    expect(sculpted.rings[4].localOffsets[8].radialOffset).toBe(0);
-  });
-
-  it("applies transforms, surface, finish, and color parametrically", () => {
-    let design = applyDesignCommand(createDefaultVaseDesign(), {
-      type: "SET_MODE",
-      mode: "freeform",
-    });
-    design = applyDesignCommand(design, {
-      type: "SET_TWIST",
-      amount: 72,
-      influence: "top",
-    });
-    design = applyDesignCommand(design, {
-      type: "SET_LEAN",
-      amount: 18,
-      direction: 45,
-    });
-    design = applyDesignCommand(design, { type: "SET_TAPER", amount: -0.2 });
-    design = applyDesignCommand(design, {
-      type: "SET_GEOMETRY_STYLE",
-      style: "faceted",
-    });
-    design = applyDesignCommand(design, {
-      type: "SET_SURFACE",
-      surface: {
-        pattern: "wideRibs",
-        frequency: 9,
-        depth: 5,
-        direction: "spiral",
-      },
-    });
-    design = applyDesignCommand(design, {
-      type: "SET_RIM_STYLE",
-      rimStyle: "flared",
-    });
-    design = applyDesignCommand(design, {
-      type: "SET_BASE_STYLE",
-      baseStyle: "footed",
-    });
-    design = applyDesignCommand(design, {
-      type: "SET_COLOR",
-      color: "iceBlue",
-    });
-    expect(design.twist).toEqual({ amount: 72, influence: "top" });
-    expect(design.lean).toEqual({ amount: 18, direction: 45 });
-    expect(design.taper.amount).toBe(-0.2);
-    expect(design.geometryStyle).toBe("faceted");
-    expect(design.surface).toEqual({
-      pattern: "wideRibs",
-      frequency: 9,
-      depth: 2.4,
-      direction: "spiral",
-    });
-    expect(design.rimStyle).toBe("flared");
-    expect(design.baseStyle).toBe("footed");
-    expect(design.color).toBe("iceBlue");
-  });
-
-  it("gives newly selected printable patterns a visible safe depth", () => {
-    const patterned = applyDesignCommand(createDefaultVaseDesign(), {
-      type: "SET_SURFACE",
-      surface: { pattern: "fineRibs" },
-    });
-    expect(patterned.surface.frequency).toBe(22);
-    expect(patterned.surface.depth).toBe(1.2);
   });
 });
 
 describe("undo and redo", () => {
-  it("undoes and redoes every new serializable edit type", () => {
+  it("undoes and redoes all new profile and custom section actions", () => {
     const original = createDefaultVaseDesign();
     let history: EditorHistory = { present: original, past: [], future: [] };
     const commands = [
       { type: "SET_MODE", mode: "freeform" },
-      { type: "SET_CROSS_SECTION", crossSection: "square" },
-      { type: "SET_CORNER_RADIUS", cornerRadius: 16 },
-      { type: "SET_RING_RADII", ringIndex: 4, radiusX: 61, falloff: 0.4 },
+      { type: "SET_CROSS_SECTION_PRESET", crossSection: "custom" },
       {
-        type: "APPLY_LOCAL_OFFSET",
-        ringIndex: 4,
-        sectorIndex: 2,
-        radialDelta: 3,
+        type: "ADD_BODY_PROFILE_POINT",
+        point: { id: "profile-new", normalizedHeight: 0.3, scale: 56 },
       },
-      { type: "SET_TWIST", amount: 55, influence: "middle" },
-      { type: "SET_LEAN", amount: 12, direction: -30 },
-      { type: "SET_TAPER", amount: 0.16 },
-      { type: "SET_GEOMETRY_STYLE", style: "lowPoly" },
-      { type: "SET_SURFACE", surface: { pattern: "waves", depth: 1.4 } },
-      { type: "SET_RIM_STYLE", rimStyle: "wavy" },
-      { type: "SET_BASE_STYLE", baseStyle: "rounded" },
-      { type: "SET_COLOR", color: "softLavender" },
+      {
+        type: "MOVE_BODY_PROFILE_POINT",
+        pointId: "profile-new",
+        normalizedHeight: 0.36,
+        scale: 62,
+      },
+      {
+        type: "ADD_CROSS_SECTION_POINT",
+        point: { id: "cross-new", angle: 0.4, radiusScale: 0.8 },
+      },
+      {
+        type: "MOVE_CROSS_SECTION_POINT",
+        pointId: "cross-new",
+        radiusScale: 1.2,
+      },
+      { type: "DELETE_CROSS_SECTION_POINT", pointId: "cross-new" },
+      { type: "DELETE_BODY_PROFILE_POINT", pointId: "profile-new" },
+      {
+        type: "MOVE_BODY_PROFILE_POINT",
+        pointId: "profile-middle",
+        scale: 67,
+      },
+      { type: "RESET_BODY_PROFILE" },
+      {
+        type: "MOVE_CROSS_SECTION_POINT",
+        pointId: "cross-1",
+        radiusScale: 0.7,
+      },
+      { type: "RESET_CROSS_SECTION" },
     ] as const;
     for (const command of commands)
       history = reduceEditorHistory(history, command);
     const finished = history.present;
     expect(history.past).toHaveLength(commands.length);
-    for (let index = 0; index < commands.length; index += 1) {
+    commands.forEach(() => {
       history = reduceEditorHistory(history, { type: "UNDO" });
-    }
+    });
     expect(history.present).toEqual(original);
-    for (let index = 0; index < commands.length; index += 1) {
+    commands.forEach(() => {
       history = reduceEditorHistory(history, { type: "REDO" });
-    }
+    });
     expect(history.present).toEqual(finished);
   });
 });

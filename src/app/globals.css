@@ -693,6 +693,10 @@ input:focus-visible {
   cursor: ew-resize;
 }
 
+.viewport-shell.tool-profile canvas {
+  cursor: default;
+}
+
 .viewport-badge {
   background: rgba(246, 249, 249, 0.78);
   border-color: rgba(190, 203, 204, 0.9);
@@ -857,6 +861,222 @@ input:focus-visible {
 
 .cross-section-preview.square {
   border-radius: 7px;
+}
+
+.cross-section-preview.custom {
+  border-radius: 44% 56% 62% 38% / 56% 36% 64% 44%;
+  transform: rotate(-12deg);
+}
+
+.cross-section-editor {
+  background: #eef3f3;
+  border: 1px solid #d2dddd;
+  border-radius: 14px;
+  padding: 10px;
+}
+
+.cross-section-editor svg {
+  background:
+    linear-gradient(rgba(122, 147, 151, 0.08) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(122, 147, 151, 0.08) 1px, transparent 1px),
+    #f8faf8;
+  background-size: 24px 24px;
+  border: 1px solid #dbe3e2;
+  border-radius: 11px;
+  display: block;
+  touch-action: none;
+  width: 100%;
+}
+
+.cross-editor-boundary {
+  fill: rgba(121, 160, 173, 0.04);
+  stroke: #c6d3d4;
+  stroke-dasharray: 3 4;
+}
+
+.cross-editor-axis {
+  stroke: #d7dfdf;
+  stroke-dasharray: 3 4;
+}
+
+.cross-editor-curve {
+  fill: rgba(121, 169, 188, 0.1);
+  pointer-events: none;
+  stroke: #4f7d8d;
+  stroke-linejoin: round;
+  stroke-width: 2.2;
+}
+
+.cross-editor-hit {
+  cursor: copy;
+  fill: transparent;
+  stroke: transparent;
+  stroke-width: 16;
+}
+
+.cross-editor-point {
+  cursor: grab;
+  fill: #f9fbf9;
+  stroke: #588393;
+  stroke-width: 2;
+}
+
+.cross-editor-point:active {
+  cursor: grabbing;
+}
+
+.cross-editor-point:hover,
+.cross-editor-point.selected {
+  fill: #fff3c9;
+  stroke: #c57942;
+}
+
+.cross-editor-hover {
+  fill: #f4b56f;
+  pointer-events: none;
+  stroke: white;
+  stroke-width: 1.5;
+}
+
+.cross-editor-center {
+  fill: #8da2a5;
+  pointer-events: none;
+}
+
+.cross-editor-actions {
+  display: grid;
+  gap: 5px;
+  grid-template-columns: 1.2fr 0.8fr;
+  margin-top: 8px;
+}
+
+.cross-editor-actions button,
+.body-profile-actions button {
+  border: 1px solid #c9d6d7;
+  border-radius: 999px;
+  color: #556568;
+  font-size: 8px;
+  padding: 8px 7px;
+}
+
+.cross-editor-actions button:last-child {
+  grid-column: 1 / -1;
+}
+
+.cross-editor-actions button:hover:not(:disabled),
+.body-profile-actions button:hover:not(:disabled) {
+  background: #e2edef;
+  border-color: #8aaab4;
+}
+
+.cross-editor-actions button:disabled,
+.body-profile-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.cross-section-editor > p {
+  color: #7c8889;
+  font-size: 8px;
+  line-height: 1.45;
+  margin: 8px 2px 0;
+}
+
+.body-profile-overlay {
+  height: 100%;
+  inset: 0;
+  position: absolute;
+  touch-action: none;
+  width: 100%;
+  z-index: 2;
+}
+
+.body-profile-guide {
+  fill: none;
+  pointer-events: none;
+  stroke: rgba(70, 111, 126, 0.9);
+  stroke-linecap: round;
+  stroke-width: 2.2;
+}
+
+.body-profile-guide.mirrored {
+  opacity: 0.25;
+  stroke-dasharray: 6 6;
+}
+
+.body-profile-hit {
+  cursor: copy;
+  fill: none;
+  stroke: transparent;
+  stroke-width: 30;
+}
+
+.body-profile-control {
+  cursor: grab;
+  outline: none;
+}
+
+.body-profile-control:active {
+  cursor: grabbing;
+}
+
+.body-profile-control line {
+  pointer-events: none;
+  stroke: rgba(95, 135, 148, 0.28);
+  stroke-dasharray: 4 5;
+}
+
+.body-profile-control circle {
+  fill: #f7fbfb;
+  stroke: #527f8f;
+  stroke-width: 2.5;
+}
+
+.body-profile-control:hover circle,
+.body-profile-control.selected circle {
+  fill: #fff0c1;
+  stroke: #c6743c;
+}
+
+.body-profile-control text,
+.body-profile-hover text {
+  fill: #5f7479;
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  pointer-events: none;
+}
+
+.body-profile-hover circle {
+  fill: #f4b56f;
+  pointer-events: none;
+  stroke: white;
+  stroke-width: 2;
+}
+
+.body-profile-editor {
+  grid-template-columns: minmax(190px, 1.2fr) minmax(150px, 1fr) repeat(
+      2,
+      minmax(100px, 1fr)
+    );
+}
+
+.body-profile-actions {
+  display: grid;
+  gap: 5px;
+}
+
+.persistence-notice {
+  background: rgba(47, 60, 64, 0.94);
+  border-radius: 10px;
+  box-shadow: 0 8px 30px rgba(34, 45, 48, 0.18);
+  color: white;
+  font-size: 10px;
+  max-width: 360px;
+  padding: 11px 14px;
+  position: fixed;
+  right: 18px;
+  top: 82px;
+  z-index: 30;
 }
 
 .wheel-preview {

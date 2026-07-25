@@ -3,6 +3,10 @@ import {
   type VaseDesign,
   type VaseRing,
 } from "@/domain/vase-design";
+import {
+  sampleBodyProfileScale,
+  sampleCustomCrossSectionRadius,
+} from "@/domain/parametric-curves";
 import type {
   CrossSectionPoint,
   MeshGenerationOptions,
@@ -111,11 +115,13 @@ export function sampleProfile(
   }
 
   const taperScale = Math.max(0.55, 1 + design.taper.amount * t);
+  const bodyScale = sampleBodyProfileScale(design.bodyProfile, t);
   const leanRadians = (design.lean.direction * Math.PI) / 180;
   const leanAmount = design.lean.amount * smoothstep(t);
   return {
-    radiusX: sample.radiusX * taperScale,
-    radiusY: sample.radiusY * taperScale,
+    radiusX: bodyScale * taperScale,
+    radiusY:
+      bodyScale * (design.crossSection === "oval" ? 0.76 : 1) * taperScale,
     centerX: sample.centerX + Math.cos(leanRadians) * leanAmount,
     centerY: sample.centerY + Math.sin(leanRadians) * leanAmount,
     rotation:
@@ -160,22 +166,70 @@ function crossSectionCoordinate(
   angle: number,
   radiusX: number,
   radiusY: number,
+  inset: number,
+  radialOffset: number,
+  customRadiusScale?: number,
 ): { x: number; z: number } {
+  if (design.crossSection === "custom") {
+    const radius = Math.max(
+      EPSILON,
+      radiusX *
+        (customRadiusScale ??
+          sampleCustomCrossSectionRadius(design.customCrossSection, angle)) -
+        inset +
+        radialOffset,
+    );
+    return { x: Math.cos(angle) * radius, z: Math.sin(angle) * radius };
+  }
+
+  const adjustedRadiusX = Math.max(EPSILON, radiusX - inset + radialOffset);
+  const adjustedRadiusY = Math.max(EPSILON, radiusY - inset + radialOffset);
   if (design.crossSection !== "square") {
-    return { x: Math.cos(angle) * radiusX, z: Math.sin(angle) * radiusY };
+    return {
+      x: Math.cos(angle) * adjustedRadiusX,
+      z: Math.sin(angle) * adjustedRadiusY,
+    };
   }
 
   const normalizedCorner = clamp(
-    design.cornerRadius / (Math.min(radiusX, radiusY) * 0.55),
+    design.cornerRadius / (Math.min(adjustedRadiusX, adjustedRadiusY) * 0.55),
     0.08,
     0.95,
   );
   const exponent = interpolate(10, 2.35, normalizedCorner);
   const power = 2 / exponent;
   return {
-    x: signedPower(Math.cos(angle), power) * radiusX,
-    z: signedPower(Math.sin(angle), power) * radiusY,
+    x: signedPower(Math.cos(angle), power) * adjustedRadiusX,
+    z: signedPower(Math.sin(angle), power) * adjustedRadiusY,
   };
+}
+
+export function getMinimumCrossSectionRadius(
+  design: VaseDesign,
+  normalizedHeight: number,
+  inset = 0,
+): number {
+  const profile = sampleProfile(design, normalizedHeight);
+  const scale = baseScale(design, normalizedHeight);
+  if (design.crossSection === "custom") {
+    let minimum = Infinity;
+    for (let index = 0; index < 128; index += 1) {
+      minimum = Math.min(
+        minimum,
+        profile.radiusX *
+          scale *
+          sampleCustomCrossSectionRadius(
+            design.customCrossSection,
+            (index / 128) * Math.PI * 2,
+          ),
+      );
+    }
+    return Math.max(EPSILON, minimum - inset);
+  }
+  return Math.max(
+    EPSILON,
+    Math.min(profile.radiusX, profile.radiusY) * scale - inset,
+  );
 }
 
 function rimStrength(normalizedHeight: number): number {
@@ -233,25 +287,39 @@ function sectionPoint(
   angle: number,
   inset: number,
   physicalHeight = normalizedHeight * design.height,
+  sampledProfile?: ProfileSample,
+  customRadiusScale?: number,
 ): CrossSectionPoint {
-  const profile = sampleProfile(design, normalizedHeight);
+  const profile = sampledProfile ?? sampleProfile(design, normalizedHeight);
   const scale = baseScale(design, normalizedHeight);
-  const baseRadiusX = Math.max(EPSILON, profile.radiusX * scale - inset);
-  const baseRadiusY = Math.max(EPSILON, profile.radiusY * scale - inset);
+  const baseRadiusX = Math.max(EPSILON, profile.radiusX * scale);
+  const baseRadiusY = Math.max(EPSILON, profile.radiusY * scale);
   const localOffset = sampleLocalOffset(design, normalizedHeight, angle);
   const patternOffset =
     inset > 0 ? 0 : sampleSurfaceOffset(design, normalizedHeight, angle);
   const rimOffset = rimRadialOffset(
     design,
     normalizedHeight,
-    Math.min(baseRadiusX, baseRadiusY),
+    Math.max(
+      EPSILON,
+      design.crossSection === "custom"
+        ? baseRadiusX *
+            Math.min(
+              ...design.customCrossSection.map((point) => point.radiusScale),
+            ) -
+            inset
+        : Math.min(baseRadiusX, baseRadiusY) - inset,
+    ),
   );
   const radialOffset = localOffset + patternOffset + rimOffset;
   const local = crossSectionCoordinate(
     design,
     angle,
-    Math.max(EPSILON, baseRadiusX + radialOffset),
-    Math.max(EPSILON, baseRadiusY + radialOffset),
+    baseRadiusX,
+    baseRadiusY,
+    inset,
+    radialOffset,
+    customRadiusScale,
   );
   const rotation = (profile.rotation * Math.PI) / 180;
   const cosine = Math.cos(rotation);
@@ -343,11 +411,19 @@ function resolvedSegments(
   design: VaseDesign,
   options: MeshGenerationOptions,
 ): { radialSegments: number; heightSegments: number } {
-  const styleSegments = {
-    smooth: { radial: 96, height: 64 },
-    faceted: { radial: 40, height: 40 },
-    lowPoly: { radial: 16, height: 18 },
-  }[design.geometryStyle];
+  const quality = options.quality ?? "export";
+  const styleSegments =
+    quality === "preview"
+      ? {
+          smooth: { radial: 96, height: 72 },
+          faceted: { radial: 40, height: 40 },
+          lowPoly: { radial: 16, height: 18 },
+        }[design.geometryStyle]
+      : {
+          smooth: { radial: 144, height: 120 },
+          faceted: { radial: 64, height: 64 },
+          lowPoly: { radial: 24, height: 24 },
+        }[design.geometryStyle];
   return {
     radialSegments: Math.max(
       12,
@@ -369,9 +445,19 @@ export function generateVaseMesh(
   const indices: number[] = [];
   const outerRows: number[][] = [];
   const innerRows: number[][] = [];
+  const customRadiusSamples =
+    design.crossSection === "custom"
+      ? Array.from({ length: radialSegments }, (_, segment) =>
+          sampleCustomCrossSectionRadius(
+            design.customCrossSection,
+            (segment / radialSegments) * Math.PI * 2,
+          ),
+        )
+      : [];
 
   for (let row = 0; row <= heightSegments; row += 1) {
     const normalizedHeight = row / heightSegments;
+    const profile = sampleProfile(design, normalizedHeight);
     const vertices: number[] = [];
     for (let segment = 0; segment < radialSegments; segment += 1) {
       vertices.push(
@@ -382,6 +468,9 @@ export function generateVaseMesh(
             normalizedHeight,
             (segment / radialSegments) * Math.PI * 2,
             0,
+            undefined,
+            profile,
+            customRadiusSamples[segment],
           ),
         ),
       );
@@ -394,6 +483,7 @@ export function generateVaseMesh(
       design.baseThickness +
       (design.height - design.baseThickness) * (row / heightSegments);
     const normalizedHeight = physicalHeight / design.height;
+    const profile = sampleProfile(design, normalizedHeight);
     const vertices: number[] = [];
     for (let segment = 0; segment < radialSegments; segment += 1) {
       vertices.push(
@@ -405,6 +495,8 @@ export function generateVaseMesh(
             (segment / radialSegments) * Math.PI * 2,
             design.wallThickness,
             physicalHeight,
+            profile,
+            customRadiusSamples[segment],
           ),
         ),
       );

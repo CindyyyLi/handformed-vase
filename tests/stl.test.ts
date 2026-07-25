@@ -12,8 +12,18 @@ describe("STL export", () => {
       mode: "freeform",
     });
     detailed = applyDesignCommand(detailed, {
-      type: "SET_CROSS_SECTION",
-      crossSection: "oval",
+      type: "SET_CROSS_SECTION_PRESET",
+      crossSection: "custom",
+    });
+    detailed = applyDesignCommand(detailed, {
+      type: "MOVE_CROSS_SECTION_POINT",
+      pointId: "cross-1",
+      radiusScale: 1.25,
+    });
+    detailed = applyDesignCommand(detailed, {
+      type: "MOVE_BODY_PROFILE_POINT",
+      pointId: "profile-middle",
+      scale: 63,
     });
     detailed = applyDesignCommand(detailed, {
       type: "SET_TWIST",

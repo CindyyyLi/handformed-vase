@@ -1,7 +1,7 @@
 import type { VaseDesign } from "@/domain/vase-design";
 import type { EditorCommand } from "@/editor/commands";
 import { RangeControl } from "./ControlPrimitives";
-import type { BandScope, ShapeTool } from "./StepPanel";
+import type { ShapeTool } from "./StepPanel";
 
 interface RingEditorProps {
   design: VaseDesign;
@@ -10,7 +10,6 @@ interface RingEditorProps {
   falloff: number;
   angularFalloff: number;
   shapeTool: ShapeTool;
-  bandScope: BandScope;
   emit: (command: EditorCommand) => void;
   onSelectRing: (ring: number) => void;
   onFalloffChange: (falloff: number) => void;
@@ -24,7 +23,6 @@ export function RingEditor({
   falloff,
   angularFalloff,
   shapeTool,
-  bandScope,
   emit,
   onSelectRing,
   onFalloffChange,
@@ -67,9 +65,9 @@ export function RingEditor({
     );
   }
 
-  const currentSide =
-    design.mode === "freeform" &&
-    (shapeTool === "point" || bandScope === "current");
+  if (shapeTool === "profile") return null;
+
+  const currentSide = design.mode === "freeform" && shapeTool === "point";
 
   return (
     <section
@@ -78,19 +76,10 @@ export function RingEditor({
       data-testid="shape-editor"
     >
       <div className="ring-editor-copy">
-        <p className="ring-eyebrow">
-          {shapeTool === "point" ? "Point region" : "Editing band"}{" "}
-          {selectedRing + 1}
-        </p>
+        <p className="ring-eyebrow">Local detail region {selectedRing + 1}</p>
         <h2>Shape at {(height / 10).toFixed(1)} cm</h2>
         <p>
-          {shapeTool === "point"
-            ? `Sector ${selectedSector + 1} of 16 · drag in the viewport or use Local depth.`
-            : currentSide
-              ? `Editing visible sector ${selectedSector + 1} with smooth angular falloff.`
-              : design.mode === "wheel"
-                ? "Adjust the full diameter; rotational symmetry stays locked."
-                : "Adjust both axes across the complete cross-section."}
+          {`Sector ${selectedSector + 1} of 16 · drag in the viewport or use Local depth.`}
         </p>
       </div>
 

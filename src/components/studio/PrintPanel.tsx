@@ -1,6 +1,9 @@
 import type { VaseDesign } from "@/domain/vase-design";
 import type { EditorCommand } from "@/editor/commands";
-import { generateVaseMesh } from "@/geometry/vase-mesh";
+import {
+  generateVaseMesh,
+  getMinimumCrossSectionRadius,
+} from "@/geometry/vase-mesh";
 import type { PrintValidationResult } from "@/validation/print-validation";
 import { useMemo } from "react";
 import { PanelSection, RangeControl } from "./ControlPrimitives";
@@ -25,17 +28,20 @@ export function PrintPanel({
   onExport,
 }: PrintPanelProps) {
   const mesh = useMemo(
-    () => generateVaseMesh(design, { radialSegments: 32, heightSegments: 32 }),
+    () =>
+      generateVaseMesh(design, {
+        radialSegments: 32,
+        heightSegments: 32,
+        quality: "preview",
+      }),
     [design],
   );
   const width = Math.max(
     mesh.bounds.max[0] - mesh.bounds.min[0],
     mesh.bounds.max[2] - mesh.bounds.min[2],
   );
-  const rim = design.rings.at(-1)!;
   const opening =
-    Math.min(rim.radiusX, rim.radiusY) * (1 + design.taper.amount) * 2 -
-    design.wallThickness * 2;
+    getMinimumCrossSectionRadius(design, 1) * 2 - design.wallThickness * 2;
 
   return (
     <aside className="studio-panel right-panel" aria-label="Print controls">

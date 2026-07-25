@@ -11,7 +11,8 @@ import {
 } from "@/validation/print-validation";
 import { create } from "zustand";
 
-export const STORAGE_KEY = "handformed:vase-design:v2";
+export const STORAGE_KEY = "handformed:vase-design:v3";
+export const PHASE_TWO_STORAGE_KEY = "handformed:vase-design:v2";
 export const LEGACY_STORAGE_KEY = "handformed:vase-design:v1";
 
 function validationFor(design: VaseDesign): PrintValidationResult {
@@ -51,6 +52,7 @@ interface EditorStore extends EditorHistory {
   angularFalloff: number;
   selectedSector: number;
   lastSavedAt: number | null;
+  loadNotice: string | null;
   isInitialized: boolean;
   dispatch: (command: EditorCommand) => void;
   selectRing: (ringIndex: number) => void;
@@ -73,6 +75,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   angularFalloff: 0.45,
   selectedSector: 0,
   lastSavedAt: null,
+  loadNotice: null,
   isInitialized: false,
 
   dispatch: (command) => {
@@ -116,10 +119,14 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   loadLocally: () => {
     try {
       const current = localStorage.getItem(STORAGE_KEY);
-      const legacy = current ? null : localStorage.getItem(LEGACY_STORAGE_KEY);
-      const saved = current ?? legacy;
+      const phaseTwo = current
+        ? null
+        : localStorage.getItem(PHASE_TWO_STORAGE_KEY);
+      const legacy =
+        current || phaseTwo ? null : localStorage.getItem(LEGACY_STORAGE_KEY);
+      const saved = current ?? phaseTwo ?? legacy;
       if (!saved) {
-        set({ isInitialized: true });
+        set({ isInitialized: true, loadNotice: null });
         return false;
       }
       const design = parseVaseDesign(JSON.parse(saved));
@@ -131,10 +138,18 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         validation: validationFor(design),
         selectedRing: Math.min(get().selectedRing, design.rings.length - 1),
         isInitialized: true,
+        loadNotice:
+          phaseTwo || legacy
+            ? "Your saved vase was upgraded to the new continuous editors."
+            : null,
       });
       return true;
     } catch {
-      set({ isInitialized: true });
+      set({
+        isInitialized: true,
+        loadNotice:
+          "We could not open the saved vase, so a safe new design is shown. The saved copy was left unchanged.",
+      });
       return false;
     }
   },

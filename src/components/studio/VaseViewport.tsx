@@ -6,7 +6,14 @@ import {
   type VaseDesign,
 } from "@/domain/vase-design";
 import { generateVaseMesh, getCrossSectionPoints } from "@/geometry/vase-mesh";
-import { ContactShadows, Grid, Line, OrbitControls } from "@react-three/drei";
+import type { DesignCommand } from "@/editor/commands";
+import {
+  ContactShadows,
+  Grid,
+  Line,
+  OrbitControls,
+  OrthographicCamera,
+} from "@react-three/drei";
 import { Canvas, type ThreeEvent } from "@react-three/fiber";
 import { useEffect, useMemo, useRef } from "react";
 import {
@@ -16,6 +23,7 @@ import {
   SRGBColorSpace,
 } from "three";
 import type { ShapeTool } from "./StepPanel";
+import { BodyProfileOverlay } from "./BodyProfileOverlay";
 
 export interface SurfaceRegion {
   ringIndex: number;
@@ -68,7 +76,10 @@ function VaseModel({
   onSelectRegion: (region: SurfaceRegion) => void;
   onApplyPoint: (region: SurfaceRegion, radialDelta: number) => void;
 }) {
-  const meshData = useMemo(() => generateVaseMesh(design), [design]);
+  const meshData = useMemo(
+    () => generateVaseMesh(design, { quality: "preview" }),
+    [design],
+  );
   const dragState = useRef<DragState | null>(null);
   const geometry = useMemo(() => {
     const next = new BufferGeometry();
@@ -111,7 +122,7 @@ function VaseModel({
   };
 
   const handleClick = (event: ThreeEvent<MouseEvent>) => {
-    if (shapeTool !== "band") return;
+    if (shapeTool !== "point") return;
     event.stopPropagation();
     const region = regionFromEvent(event);
     onSelectRing(region.ringIndex);
@@ -201,7 +212,7 @@ function VaseModel({
           }}
         />
       </mesh>
-      {shapeTool === "band" ? (
+      {shapeTool === "point" ? (
         <Line
           color="#f4b56f"
           depthTest={false}
@@ -230,6 +241,10 @@ export function VaseViewport({
   onSelectRing,
   onSelectRegion,
   onApplyPoint,
+  selectedProfilePointId,
+  onSelectProfilePoint,
+  onPreview,
+  onCommit,
 }: {
   design: VaseDesign;
   selectedRing: number;
@@ -240,6 +255,10 @@ export function VaseViewport({
   onSelectRing: (ringIndex: number) => void;
   onSelectRegion: (region: SurfaceRegion) => void;
   onApplyPoint: (region: SurfaceRegion, radialDelta: number) => void;
+  selectedProfilePointId: string | null;
+  onSelectProfilePoint: (pointId: string | null) => void;
+  onPreview: (command: DesignCommand | null) => void;
+  onCommit: (command: DesignCommand) => void;
 }) {
   const floor = -design.height * 0.005;
   const orbitEnabled = shapeTool === "orbit" || reviewMode;
@@ -247,8 +266,8 @@ export function VaseViewport({
     ? "360° preview · drag to inspect"
     : shapeTool === "point"
       ? "Hover a region · drag outward or inward"
-      : shapeTool === "band"
-        ? "Click the vase to choose a height · camera locked"
+      : shapeTool === "profile"
+        ? "Pull the outline · click between points to add"
         : "Drag to orbit · scroll to zoom";
 
   return (
@@ -284,6 +303,15 @@ export function VaseViewport({
           position={[4, 1, -3]}
         />
         <pointLight color="#d8cfff" intensity={0.75} position={[0, 3, 4]} />
+        {shapeTool === "profile" ? (
+          <OrthographicCamera
+            far={100}
+            makeDefault
+            near={0.1}
+            position={[0, 0, 4]}
+            zoom={174}
+          />
+        ) : null}
         <VaseModel
           design={design}
           localEditing={localEditing}
@@ -327,6 +355,15 @@ export function VaseViewport({
           target={[0, 0, 0]}
         />
       </Canvas>
+      {shapeTool === "profile" ? (
+        <BodyProfileOverlay
+          design={design}
+          onCommit={onCommit}
+          onPreview={onPreview}
+          onSelectPoint={onSelectProfilePoint}
+          selectedPointId={selectedProfilePointId}
+        />
+      ) : null}
       <div className="viewport-badge top-left">
         <span className="h-1.5 w-1.5 rounded-full bg-[#6c9bad]" /> Live
         printable geometry

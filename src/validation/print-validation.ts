@@ -1,4 +1,9 @@
+import {
+  sampleBodyProfileScale,
+  sampleCustomCrossSectionRadius,
+} from "@/domain/parametric-curves";
 import type { VaseDesign } from "@/domain/vase-design";
+import { getMinimumCrossSectionRadius } from "@/geometry/vase-mesh";
 import type { VaseMeshData } from "@/geometry/mesh-types";
 
 export type PrintStatus =
@@ -20,10 +25,13 @@ export const PRINT_LIMITS = {
   minimumWallThickness: 2.4,
   minimumBaseThickness: 3,
   minimumOpeningWidth: 20,
+  minimumBodyScale: 10,
   maximumPrintDimension: 250,
   maximumPatternDepth: 2.4,
   minimumCornerRadius: 4,
   maximumLocalIndentation: 9,
+  maximumNearbyProfileChange: 24,
+  maximumConcavityRatio: 2.6,
 } as const;
 
 function message(
@@ -32,7 +40,226 @@ function message(
   level: ValidationLevel,
   customerMessage: string,
 ): void {
+  if (messages.some((entry) => entry.code === code)) return;
   messages.push({ code, level, message: customerMessage });
+}
+
+interface Point2 {
+  x: number;
+  y: number;
+}
+
+function orientation(a: Point2, b: Point2, c: Point2): number {
+  return (b.y - a.y) * (c.x - b.x) - (b.x - a.x) * (c.y - b.y);
+}
+
+function segmentsIntersect(
+  firstA: Point2,
+  firstB: Point2,
+  secondA: Point2,
+  secondB: Point2,
+): boolean {
+  const first = orientation(firstA, firstB, secondA);
+  const second = orientation(firstA, firstB, secondB);
+  const third = orientation(secondA, secondB, firstA);
+  const fourth = orientation(secondA, secondB, firstB);
+  return first * second < 0 && third * fourth < 0;
+}
+
+function customSectionSelfIntersects(design: VaseDesign): boolean {
+  const samples = Array.from({ length: 64 }, (_, index) => {
+    const angle = (index / 64) * Math.PI * 2;
+    const radius = sampleCustomCrossSectionRadius(
+      design.customCrossSection,
+      angle,
+    );
+    return { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius };
+  });
+  for (let first = 0; first < samples.length; first += 1) {
+    const firstNext = (first + 1) % samples.length;
+    for (let second = first + 2; second < samples.length; second += 1) {
+      const secondNext = (second + 1) % samples.length;
+      if (first === secondNext || firstNext === second) continue;
+      if (
+        segmentsIntersect(
+          samples[first],
+          samples[firstNext],
+          samples[second],
+          samples[secondNext],
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function validateBodyProfile(
+  design: VaseDesign,
+  messages: ValidationMessage[],
+): void {
+  for (let index = 0; index < design.bodyProfile.length; index += 1) {
+    const point = design.bodyProfile[index];
+    if (!Number.isFinite(point.scale) || point.scale <= 0) {
+      message(
+        messages,
+        "invalid-body-scale",
+        "error",
+        "One Body Profile point has an invalid width.",
+      );
+      continue;
+    }
+    if (point.scale < PRINT_LIMITS.minimumBodyScale) {
+      message(
+        messages,
+        "body-scale-narrow",
+        "error",
+        "Widen the narrowest Body Profile point for a printable inner wall.",
+      );
+    }
+    const previous = design.bodyProfile[index - 1];
+    if (previous) {
+      const heightGap = point.normalizedHeight - previous.normalizedHeight;
+      if (heightGap <= 0) {
+        message(
+          messages,
+          heightGap === 0 ? "duplicate-profile-height" : "profile-order",
+          "error",
+          heightGap === 0
+            ? "Two Body Profile points occupy the same height."
+            : "Body Profile points must stay ordered from bottom to top.",
+        );
+      } else if (
+        heightGap < 0.3 &&
+        Math.abs(point.scale - previous.scale) >
+          PRINT_LIMITS.maximumNearbyProfileChange
+      ) {
+        message(
+          messages,
+          "abrupt-profile",
+          "warning",
+          "Soften the transition between nearby Body Profile points.",
+        );
+      }
+    }
+  }
+
+  for (let sample = 0; sample <= 128; sample += 1) {
+    const scale = sampleBodyProfileScale(design.bodyProfile, sample / 128);
+    if (!Number.isFinite(scale) || scale <= 0) {
+      message(
+        messages,
+        "profile-spline-invalid",
+        "error",
+        "The Body Profile curve produced an invalid intermediate width.",
+      );
+      break;
+    }
+  }
+}
+
+function validateCustomCrossSection(
+  design: VaseDesign,
+  messages: ValidationMessage[],
+): void {
+  if (design.crossSection !== "custom") return;
+  const ordered = design.customCrossSection;
+  for (let index = 0; index < ordered.length; index += 1) {
+    const point = ordered[index];
+    if (!Number.isFinite(point.radiusScale) || point.radiusScale <= 0) {
+      message(
+        messages,
+        "cross-section-center",
+        "error",
+        "The custom Cross Section cannot cross its center.",
+      );
+    }
+    if (index > 0 && point.angle <= ordered[index - 1].angle) {
+      message(
+        messages,
+        "cross-section-order",
+        "error",
+        "Custom Cross Section points must stay in angular order.",
+      );
+    }
+  }
+
+  if (customSectionSelfIntersects(design)) {
+    message(
+      messages,
+      "cross-section-self-intersection",
+      "error",
+      "The custom Cross Section cannot overlap itself.",
+    );
+  }
+
+  const controlMinimum = Math.min(...ordered.map((point) => point.radiusScale));
+  const controlMaximum = Math.max(...ordered.map((point) => point.radiusScale));
+  let sampledMinimum = Infinity;
+  let sampledMaximum = -Infinity;
+  for (let index = 0; index < 128; index += 1) {
+    const sampled = sampleCustomCrossSectionRadius(
+      ordered,
+      (index / 128) * Math.PI * 2,
+    );
+    sampledMinimum = Math.min(sampledMinimum, sampled);
+    sampledMaximum = Math.max(sampledMaximum, sampled);
+    if (!Number.isFinite(sampled) || sampled <= 0) {
+      message(
+        messages,
+        "cross-section-spline-invalid",
+        "error",
+        "The custom Cross Section curve produced an invalid radius.",
+      );
+      break;
+    }
+  }
+  if (
+    sampledMinimum < controlMinimum - 0.0001 ||
+    sampledMaximum > controlMaximum + 0.0001
+  ) {
+    message(
+      messages,
+      "cross-section-spline-overshoot",
+      "error",
+      "The custom Cross Section curve overshot its control points.",
+    );
+  }
+  if (
+    sampledMinimum > 0 &&
+    sampledMaximum / sampledMinimum > PRINT_LIMITS.maximumConcavityRatio
+  ) {
+    message(
+      messages,
+      "cross-section-concavity",
+      "warning",
+      "Soften the deepest custom Cross Section indentation.",
+    );
+  }
+
+  let minimumPhysicalRadius = Infinity;
+  for (let height = 0; height <= 32; height += 1) {
+    minimumPhysicalRadius = Math.min(
+      minimumPhysicalRadius,
+      getMinimumCrossSectionRadius(design, height / 32),
+    );
+  }
+  if (minimumPhysicalRadius <= design.wallThickness + 2) {
+    message(
+      messages,
+      "invalid-inner-wall-offset",
+      "error",
+      "Widen the custom Cross Section so its inner wall remains continuous.",
+    );
+  } else if (minimumPhysicalRadius <= design.wallThickness + 5) {
+    message(
+      messages,
+      "cross-section-narrow",
+      "warning",
+      "One part of the custom Cross Section is close to the inner-wall limit.",
+    );
+  }
 }
 
 export function validatePrint(
@@ -69,24 +296,21 @@ export function validatePrint(
     );
   }
 
-  const rim = design.rings.at(-1);
-  if (rim) {
-    const taperScale = 1 + design.taper.amount;
-    const openingWidth =
-      Math.min(rim.radiusX, rim.radiusY) * taperScale * 2 -
-      design.wallThickness * 2;
-    if (openingWidth < PRINT_LIMITS.minimumOpeningWidth) {
-      message(
-        messages,
-        "opening-narrow",
-        "error",
-        "Widen the opening so the vase can be printed reliably.",
-      );
-    }
+  validateBodyProfile(design, messages);
+  validateCustomCrossSection(design, messages);
+
+  const openingWidth =
+    getMinimumCrossSectionRadius(design, 1) * 2 - design.wallThickness * 2;
+  if (openingWidth < PRINT_LIMITS.minimumOpeningWidth) {
+    message(
+      messages,
+      "opening-narrow",
+      "error",
+      "Widen the opening so the vase can be printed reliably.",
+    );
   }
 
-  for (let index = 0; index < design.rings.length; index += 1) {
-    const ring = design.rings[index];
+  for (const ring of design.rings) {
     if (
       !Number.isFinite(ring.radiusX) ||
       !Number.isFinite(ring.radiusY) ||
@@ -97,16 +321,20 @@ export function validatePrint(
         messages,
         "invalid-radius",
         "error",
-        "One height band has an invalid width.",
+        "One saved local-detail band has an invalid width.",
       );
       break;
     }
-    if (Math.min(ring.radiusX, ring.radiusY) <= design.wallThickness + 4) {
+    if (
+      !Number.isFinite(ring.centerX) ||
+      !Number.isFinite(ring.centerY) ||
+      !Number.isFinite(ring.rotation)
+    ) {
       message(
         messages,
-        "ring-narrow",
+        "invalid-local-detail",
         "error",
-        "One height band is too narrow to print.",
+        "One saved local-detail band is invalid.",
       );
       break;
     }
@@ -121,21 +349,6 @@ export function validatePrint(
         "local-indentation",
         "warning",
         "A local indentation was softened to protect the inner wall.",
-      );
-      break;
-    }
-
-    const previous = design.rings[index - 1];
-    if (
-      previous &&
-      (Math.abs(previous.radiusX - ring.radiusX) > 24 ||
-        Math.abs(previous.radiusY - ring.radiusY) > 24)
-    ) {
-      message(
-        messages,
-        "abrupt-profile",
-        "warning",
-        "Soften the transition between nearby height bands.",
       );
       break;
     }
@@ -162,11 +375,7 @@ export function validatePrint(
     );
   }
 
-  const baseRing = design.rings[0];
-  const baseRadius = baseRing
-    ? Math.min(baseRing.radiusX, baseRing.radiusY) *
-      (design.baseStyle === "footed" ? 1.12 : 1)
-    : 0;
+  const baseRadius = getMinimumCrossSectionRadius(design, 0);
   if (design.lean.amount > baseRadius * 0.72) {
     message(
       messages,
@@ -184,8 +393,9 @@ export function validatePrint(
   }
 
   const widestRadius = Math.max(
-    ...design.rings.flatMap((ring) => [ring.radiusX, ring.radiusY]),
+    ...design.bodyProfile.map((point) => point.scale),
   );
+  const baseRing = design.rings[0];
   if (
     baseRadius < widestRadius * 0.55 ||
     (baseRing && Math.hypot(baseRing.centerX, baseRing.centerY) > 2)

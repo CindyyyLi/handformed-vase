@@ -1,6 +1,9 @@
 import { FILAMENT_COLORS, type VaseDesign } from "@/domain/vase-design";
-import type { EditorCommand } from "@/editor/commands";
-import { generateVaseMesh } from "@/geometry/vase-mesh";
+import type { DesignCommand, EditorCommand } from "@/editor/commands";
+import {
+  generateVaseMesh,
+  getMinimumCrossSectionRadius,
+} from "@/geometry/vase-mesh";
 import type { PrintValidationResult } from "@/validation/print-validation";
 import { useMemo } from "react";
 import {
@@ -10,20 +13,19 @@ import {
   SegmentedControl,
   ToolNote,
 } from "./ControlPrimitives";
+import { CrossSectionEditor } from "./CrossSectionEditor";
 import type { StudioStep } from "./StudioHeader";
 
-export type ShapeTool = "orbit" | "band" | "point";
-export type BandScope = "all" | "current";
+export type ShapeTool = "orbit" | "profile" | "point";
 
 interface StepPanelProps {
   step: StudioStep;
   design: VaseDesign;
   validation: PrintValidationResult;
   shapeTool: ShapeTool;
-  bandScope: BandScope;
   emit: (command: EditorCommand) => void;
+  onPreview: (command: DesignCommand | null) => void;
   onShapeToolChange: (tool: ShapeTool) => void;
-  onBandScopeChange: (scope: BandScope) => void;
   onSave: () => void;
   onExport: () => void;
   onBackToEdit: () => void;
@@ -74,7 +76,11 @@ function HeightChoices({
   );
 }
 
-function BasePanel({ design, emit }: Pick<StepPanelProps, "design" | "emit">) {
+function BasePanel({
+  design,
+  emit,
+  onPreview,
+}: Pick<StepPanelProps, "design" | "emit" | "onPreview">) {
   return (
     <>
       <PanelSection eyebrow="Base · Mode" title="Choose how to shape">
@@ -91,14 +97,13 @@ function BasePanel({ design, emit }: Pick<StepPanelProps, "design" | "emit">) {
         <p className="mt-3 text-[10px] leading-relaxed text-[#7b8485]">
           {design.mode === "wheel"
             ? "A simple pottery-wheel form. Every height stays perfectly round and centered."
-            : "Begin with a cross-section, then shape axes and local regions independently."}
+            : "Choose one top-view cross-section, then scale that same section continuously through height."}
         </p>
         {design.mode === "freeform" ? (
           <div className="mt-3">
             <ToolNote>
-              Returning to Wheel averages each band into a circle and removes
-              local offsets and twist. Your height and overall silhouette are
-              preserved.
+              Returning to Wheel restores circular symmetry while preserving
+              your Body Profile and saved custom Cross Section.
             </ToolNote>
           </div>
         ) : null}
@@ -106,12 +111,13 @@ function BasePanel({ design, emit }: Pick<StepPanelProps, "design" | "emit">) {
 
       {design.mode === "freeform" ? (
         <PanelSection eyebrow="Base · Section" title="Starting cross-section">
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2">
             {(
               [
                 ["round", "Round"],
                 ["oval", "Oval"],
                 ["square", "Square"],
+                ["custom", "Draw Custom"],
               ] as const
             ).map(([value, label]) => (
               <button
@@ -122,7 +128,10 @@ function BasePanel({ design, emit }: Pick<StepPanelProps, "design" | "emit">) {
                 data-testid={`cross-section-${value}`}
                 key={value}
                 onClick={() =>
-                  emit({ type: "SET_CROSS_SECTION", crossSection: value })
+                  emit({
+                    type: "SET_CROSS_SECTION_PRESET",
+                    crossSection: value,
+                  })
                 }
                 type="button"
               >
@@ -151,6 +160,15 @@ function BasePanel({ design, emit }: Pick<StepPanelProps, "design" | "emit">) {
               </p>
             </div>
           ) : null}
+          {design.crossSection === "custom" ? (
+            <div className="mt-5">
+              <CrossSectionEditor
+                design={design}
+                onCommit={emit}
+                onPreview={onPreview}
+              />
+            </div>
+          ) : null}
         </PanelSection>
       ) : (
         <PanelSection eyebrow="Base · Form" title="A balanced beginning">
@@ -159,7 +177,8 @@ function BasePanel({ design, emit }: Pick<StepPanelProps, "design" | "emit">) {
           </div>
           <p className="mt-3 text-[10px] leading-relaxed text-[#7b8485]">
             Wheel Mode always begins round. Shape its silhouette one horizontal
-            band at a time in the next step.
+            position at a time with the continuous Body Profile in the next
+            step.
           </p>
         </PanelSection>
       )}
@@ -174,26 +193,17 @@ function BasePanel({ design, emit }: Pick<StepPanelProps, "design" | "emit">) {
 function ShapePanel({
   design,
   shapeTool,
-  bandScope,
   onShapeToolChange,
-  onBandScopeChange,
-}: Pick<
-  StepPanelProps,
-  | "design"
-  | "shapeTool"
-  | "bandScope"
-  | "onShapeToolChange"
-  | "onBandScopeChange"
->) {
+}: Pick<StepPanelProps, "design" | "shapeTool" | "onShapeToolChange">) {
   const tools =
     design.mode === "wheel"
       ? ([
-          { value: "band", label: "Band" },
+          { value: "profile", label: "Body Profile" },
           { value: "orbit", label: "Orbit" },
         ] as const)
       : ([
-          { value: "band", label: "Band" },
-          { value: "point", label: "Point" },
+          { value: "profile", label: "Body Profile" },
+          { value: "point", label: "Local Detail" },
           { value: "orbit", label: "Orbit" },
         ] as const);
   return (
@@ -211,37 +221,17 @@ function ShapePanel({
             {shapeTool === "orbit"
               ? "Drag in the viewport to rotate the camera. Orbit mode never edits the vase."
               : shapeTool === "point"
-                ? "Hover to find a surface region. Drag away from the center for a bulge or toward it for an indentation."
-                : design.mode === "wheel"
-                  ? "Choose a height, then change its diameter. Falloff blends the edit into neighboring bands."
-                  : "Choose a height and adjust both axes, or focus the edit on the current visible side."}
+                ? "The existing 16-sector local deformation tool remains available for Freeform surface shaping."
+                : "The camera is locked to a near-orthographic side view. Pull the visible outline or click it to add a control point."}
           </ToolNote>
         </div>
       </PanelSection>
 
-      {design.mode === "freeform" && shapeTool === "band" ? (
-        <PanelSection eyebrow="Shape · Reach" title="Where should it move?">
-          <SegmentedControl
-            label="Band reach"
-            options={[
-              { value: "all", label: "All Sides" },
-              { value: "current", label: "Current Side" },
-            ]}
-            value={bandScope}
-            onChange={onBandScopeChange}
-            testIdPrefix="band-scope"
-          />
-          <p className="mt-3 text-[9px] leading-relaxed text-[#858d8d]">
-            Current Side uses the same smooth 16-sector offset system as the
-            Point tool; it never moves arbitrary mesh vertices.
-          </p>
-        </PanelSection>
-      ) : null}
-
       <PanelSection eyebrow="Shape · Safety" title="Print-aware editing">
         <p className="text-[10px] leading-relaxed text-[#7b8485]">
-          Local depth and band radii are limited before they can cross the inner
-          wall. Print status refreshes after every committed edit.
+          Body width, point spacing, and local depth are limited before they can
+          cross the inner wall. Print status refreshes after every committed
+          edit.
         </p>
       </PanelSection>
     </>
@@ -519,10 +509,8 @@ function ReviewPanel({
     mesh.bounds.max[0] - mesh.bounds.min[0],
     mesh.bounds.max[2] - mesh.bounds.min[2],
   );
-  const rim = design.rings.at(-1)!;
   const opening =
-    Math.min(rim.radiusX, rim.radiusY) * (1 + design.taper.amount) * 2 -
-    design.wallThickness * 2;
+    getMinimumCrossSectionRadius(design, 1) * 2 - design.wallThickness * 2;
   const transformSummary = [
     design.mode === "freeform" && design.twist.amount !== 0
       ? `${design.twist.amount}° ${design.twist.influence} twist`
@@ -568,7 +556,11 @@ function ReviewPanel({
           </div>
           <div>
             <dt>Cross-section</dt>
-            <dd>{titleCase(design.crossSection)}</dd>
+            <dd>
+              {design.crossSection === "custom"
+                ? "Draw Custom"
+                : titleCase(design.crossSection)}
+            </dd>
           </div>
           <div>
             <dt>Transform</dt>

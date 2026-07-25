@@ -1,7 +1,11 @@
 import { z } from "zod";
 
-export const SCHEMA_VERSION = 2 as const;
+export const SCHEMA_VERSION = 3 as const;
 export const LOCAL_SECTOR_COUNT = 16;
+export const BODY_PROFILE_MIN_POINTS = 2;
+export const BODY_PROFILE_MAX_POINTS = 16;
+export const CUSTOM_CROSS_SECTION_MIN_POINTS = 5;
+export const CUSTOM_CROSS_SECTION_MAX_POINTS = 16;
 
 export const FILAMENT_COLORS = {
   frostClear: "#dce8ea",
@@ -11,6 +15,24 @@ export const FILAMENT_COLORS = {
   amber: "#d89a4e",
   neonLime: "#a9e34b",
 } as const;
+
+const stableIdSchema = z.string().min(1).max(48);
+
+export const bodyProfilePointSchema = z.object({
+  id: stableIdSchema,
+  normalizedHeight: z.number().finite().min(0).max(1),
+  scale: z.number().finite().min(8).max(125),
+});
+
+export const customCrossSectionPointSchema = z.object({
+  id: stableIdSchema,
+  angle: z
+    .number()
+    .finite()
+    .min(0)
+    .max(Math.PI * 2),
+  radiusScale: z.number().finite().min(0.35).max(1.6),
+});
 
 export const localOffsetSchema = z.object({
   angle: z
@@ -39,8 +61,18 @@ export const vaseDesignSchema = z
     maxWidth: z.number().finite().min(30).max(300),
     wallThickness: z.number().finite().min(0.8).max(12),
     baseThickness: z.number().finite().min(1).max(20),
-    crossSection: z.enum(["round", "oval", "square"]),
+    crossSection: z.enum(["round", "oval", "square", "custom"]),
     cornerRadius: z.number().finite().min(3).max(24),
+    bodyProfile: z
+      .array(bodyProfilePointSchema)
+      .min(BODY_PROFILE_MIN_POINTS)
+      .max(BODY_PROFILE_MAX_POINTS),
+    customCrossSection: z
+      .array(customCrossSectionPointSchema)
+      .min(CUSTOM_CROSS_SECTION_MIN_POINTS)
+      .max(CUSTOM_CROSS_SECTION_MAX_POINTS),
+    // Phase 2's ring lattice remains the source for optional ring-local
+    // Freeform detail. It is no longer the body-silhouette editing model.
     rings: z.array(vaseRingSchema).min(3).max(64),
     twist: z.object({
       amount: z.number().finite().min(-180).max(180),
@@ -102,6 +134,64 @@ export const vaseDesignSchema = z
       });
     }
 
+    const profileIds = new Set<string>();
+    design.bodyProfile.forEach((point, index) => {
+      if (profileIds.has(point.id)) {
+        context.addIssue({
+          code: "custom",
+          path: ["bodyProfile", index, "id"],
+          message: "Body Profile point IDs must be unique.",
+        });
+      }
+      profileIds.add(point.id);
+      if (
+        index > 0 &&
+        point.normalizedHeight <= design.bodyProfile[index - 1].normalizedHeight
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["bodyProfile", index, "normalizedHeight"],
+          message: "Body Profile points must be ordered from bottom to top.",
+        });
+      }
+    });
+    if (design.bodyProfile[0].normalizedHeight !== 0) {
+      context.addIssue({
+        code: "custom",
+        path: ["bodyProfile", 0, "normalizedHeight"],
+        message: "The Body Profile must begin at the base.",
+      });
+    }
+    if (design.bodyProfile.at(-1)?.normalizedHeight !== 1) {
+      context.addIssue({
+        code: "custom",
+        path: ["bodyProfile", design.bodyProfile.length - 1],
+        message: "The Body Profile must end at the rim.",
+      });
+    }
+
+    const sectionIds = new Set<string>();
+    design.customCrossSection.forEach((point, index) => {
+      if (sectionIds.has(point.id)) {
+        context.addIssue({
+          code: "custom",
+          path: ["customCrossSection", index, "id"],
+          message: "Cross Section point IDs must be unique.",
+        });
+      }
+      sectionIds.add(point.id);
+      if (
+        index > 0 &&
+        point.angle <= design.customCrossSection[index - 1].angle
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["customCrossSection", index, "angle"],
+          message: "Cross Section points must stay in angular order.",
+        });
+      }
+    });
+
     if (design.mode === "wheel") {
       if (design.crossSection !== "round" || design.twist.amount !== 0) {
         context.addIssue({
@@ -128,6 +218,45 @@ export const vaseDesignSchema = z
       });
     }
   });
+
+const phaseTwoDesignSchema = z.object({
+  schemaVersion: z.literal(2),
+  mode: z.enum(["wheel", "freeform"]),
+  height: z.number().finite(),
+  maxWidth: z.number().finite(),
+  wallThickness: z.number().finite(),
+  baseThickness: z.number().finite(),
+  crossSection: z.enum(["round", "oval", "square"]),
+  cornerRadius: z.number().finite(),
+  rings: z.array(vaseRingSchema).min(3).max(64),
+  twist: z.object({
+    amount: z.number().finite(),
+    influence: z.enum(["whole", "top", "middle"]),
+  }),
+  lean: z.object({
+    amount: z.number().finite(),
+    direction: z.number().finite(),
+  }),
+  taper: z.object({ amount: z.number().finite() }),
+  geometryStyle: z.enum(["smooth", "faceted", "lowPoly"]),
+  surface: z.object({
+    pattern: z.enum(["none", "wideRibs", "fineRibs", "waves"]),
+    frequency: z.number().int(),
+    depth: z.number().finite(),
+    direction: z.enum(["vertical", "horizontal", "spiral"]),
+  }),
+  rimStyle: z.enum(["straight", "flared", "wavy", "folded"]),
+  baseStyle: z.enum(["flat", "rounded", "footed"]),
+  color: z.enum([
+    "frostClear",
+    "iceBlue",
+    "smoke",
+    "softLavender",
+    "amber",
+    "neonLime",
+  ]),
+  material: z.literal("translucentPLA"),
+});
 
 const phaseOneRingSchema = z.object({
   normalizedHeight: z.number().finite().min(0).max(1),
@@ -169,6 +298,10 @@ const phaseOneDesignSchema = z.object({
 
 export type VaseDesign = z.infer<typeof vaseDesignSchema>;
 export type VaseRing = z.infer<typeof vaseRingSchema>;
+export type BodyProfilePoint = z.infer<typeof bodyProfilePointSchema>;
+export type CustomCrossSectionPoint = z.infer<
+  typeof customCrossSectionPointSchema
+>;
 export type CrossSection = VaseDesign["crossSection"];
 export type LocalOffset = VaseRing["localOffsets"][number];
 
@@ -197,11 +330,23 @@ export function createLocalOffsets(
   });
 }
 
-export function migrateVaseDesign(value: unknown): VaseDesign {
+export function createCircularCrossSectionPoints(
+  count = 8,
+): CustomCrossSectionPoint[] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `cross-${index + 1}`,
+    angle: (index / count) * Math.PI * 2,
+    radiusScale: 1,
+  }));
+}
+
+function phaseOneToPhaseTwo(
+  value: unknown,
+): z.infer<typeof phaseTwoDesignSchema> {
   const legacy = phaseOneDesignSchema.parse(value);
   const leanAmount = Math.hypot(legacy.lean.x, legacy.lean.y);
-  const migrated: VaseDesign = {
-    schemaVersion: SCHEMA_VERSION,
+  return phaseTwoDesignSchema.parse({
+    schemaVersion: 2,
     mode: legacy.mode,
     height: legacy.height,
     maxWidth: legacy.maxWidth,
@@ -259,8 +404,40 @@ export function migrateVaseDesign(value: unknown): VaseDesign {
     baseStyle: legacy.baseType === "soft" ? "rounded" : "flat",
     color: "frostClear",
     material: "translucentPLA",
-  };
-  return vaseDesignSchema.parse(migrated);
+  });
+}
+
+function phaseTwoToPhaseThree(value: unknown): VaseDesign {
+  const legacy = phaseTwoDesignSchema.parse(value);
+  const bodyProfile = legacy.rings.map((ring, index) => {
+    const scale =
+      legacy.crossSection === "oval"
+        ? ring.radiusX
+        : (ring.radiusX + ring.radiusY) / 2;
+    return {
+      id: `profile-migrated-${index + 1}`,
+      normalizedHeight: ring.normalizedHeight,
+      scale: Math.min(125, Math.max(8, scale)),
+    };
+  });
+  return vaseDesignSchema.parse({
+    ...legacy,
+    schemaVersion: SCHEMA_VERSION,
+    bodyProfile,
+    customCrossSection: createCircularCrossSectionPoints(),
+  });
+}
+
+export function migrateVaseDesign(value: unknown): VaseDesign {
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "schemaVersion" in value &&
+    value.schemaVersion === 1
+  ) {
+    return phaseTwoToPhaseThree(phaseOneToPhaseTwo(value));
+  }
+  return phaseTwoToPhaseThree(value);
 }
 
 export function parseVaseDesign(value: unknown): VaseDesign {
@@ -268,7 +445,7 @@ export function parseVaseDesign(value: unknown): VaseDesign {
     typeof value === "object" &&
     value !== null &&
     "schemaVersion" in value &&
-    value.schemaVersion === 1
+    (value.schemaVersion === 1 || value.schemaVersion === 2)
   ) {
     return migrateVaseDesign(value);
   }
