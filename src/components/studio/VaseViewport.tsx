@@ -1,28 +1,75 @@
 "use client";
 
-import type { VaseDesign } from "@/domain/vase-design";
+import {
+  FILAMENT_COLORS,
+  LOCAL_SECTOR_COUNT,
+  type VaseDesign,
+} from "@/domain/vase-design";
 import { generateVaseMesh, getCrossSectionPoints } from "@/geometry/vase-mesh";
-import { Line, OrbitControls, ContactShadows, Grid } from "@react-three/drei";
+import { ContactShadows, Grid, Line, OrbitControls } from "@react-three/drei";
 import { Canvas, type ThreeEvent } from "@react-three/fiber";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
   BufferGeometry,
-  Color,
   Float32BufferAttribute,
   Mesh,
   SRGBColorSpace,
 } from "three";
+import type { ShapeTool } from "./StepPanel";
+
+export interface SurfaceRegion {
+  ringIndex: number;
+  sectorIndex: number;
+}
+
+interface DragState extends SurfaceRegion {
+  startClientX: number;
+  outwardSign: number;
+}
+
+function nearestRegion(
+  design: VaseDesign,
+  point: { x: number; y: number; z: number },
+): SurfaceRegion {
+  const normalizedHeight = Math.min(1, Math.max(0, point.y / design.height));
+  let ringIndex = 0;
+  let ringDistance = Infinity;
+  design.rings.forEach((ring, index) => {
+    const distance = Math.abs(ring.normalizedHeight - normalizedHeight);
+    if (distance < ringDistance) {
+      ringDistance = distance;
+      ringIndex = index;
+    }
+  });
+  const angle = Math.atan2(point.z, point.x);
+  const normalizedAngle =
+    (((angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2);
+  const sectorIndex =
+    Math.round(normalizedAngle * LOCAL_SECTOR_COUNT) % LOCAL_SECTOR_COUNT;
+  return { ringIndex, sectorIndex };
+}
 
 function VaseModel({
   design,
   selectedRing,
+  selectedSector,
+  shapeTool,
+  localEditing,
   onSelectRing,
+  onSelectRegion,
+  onApplyPoint,
 }: {
   design: VaseDesign;
   selectedRing: number;
+  selectedSector: number;
+  shapeTool: ShapeTool;
+  localEditing: boolean;
   onSelectRing: (ringIndex: number) => void;
+  onSelectRegion: (region: SurfaceRegion) => void;
+  onApplyPoint: (region: SurfaceRegion, radialDelta: number) => void;
 }) {
   const meshData = useMemo(() => generateVaseMesh(design), [design]);
+  const dragState = useRef<DragState | null>(null);
   const geometry = useMemo(() => {
     const next = new BufferGeometry();
     next.setAttribute(
@@ -48,24 +95,70 @@ function VaseModel({
       ),
     [design, selectedHeight],
   );
+  const regionPoint = useMemo(() => {
+    const points = getCrossSectionPoints(
+      design,
+      selectedHeight,
+      LOCAL_SECTOR_COUNT,
+    );
+    const point = points[selectedSector] ?? points[0];
+    return [point.x, point.y, point.z] as [number, number, number];
+  }, [design, selectedHeight, selectedSector]);
+
+  const regionFromEvent = (event: ThreeEvent<PointerEvent | MouseEvent>) => {
+    const localPoint = (event.object as Mesh).worldToLocal(event.point.clone());
+    return nearestRegion(design, localPoint);
+  };
 
   const handleClick = (event: ThreeEvent<MouseEvent>) => {
+    if (shapeTool !== "band") return;
     event.stopPropagation();
-    const localPoint = (event.object as Mesh).worldToLocal(event.point.clone());
-    const normalizedHeight = Math.min(
-      1,
-      Math.max(0, localPoint.y / design.height),
+    const region = regionFromEvent(event);
+    onSelectRing(region.ringIndex);
+    if (localEditing) onSelectRegion(region);
+  };
+
+  const handlePointerMove = (event: ThreeEvent<PointerEvent>) => {
+    if (!localEditing) return;
+    event.stopPropagation();
+    const region = regionFromEvent(event);
+    onSelectRegion(region);
+  };
+
+  const handlePointerDown = (event: ThreeEvent<PointerEvent>) => {
+    if (shapeTool !== "point") return;
+    event.stopPropagation();
+    const region = regionFromEvent(event);
+    onSelectRegion(region);
+    const element = event.nativeEvent.target as HTMLElement;
+    const bounds = element.getBoundingClientRect();
+    dragState.current = {
+      ...region,
+      startClientX: event.nativeEvent.clientX,
+      outwardSign:
+        event.nativeEvent.clientX >= bounds.left + bounds.width / 2 ? 1 : -1,
+    };
+    const target = event.target as unknown as {
+      setPointerCapture?: (pointerId: number) => void;
+    };
+    target.setPointerCapture?.(event.pointerId);
+  };
+
+  const handlePointerUp = (event: ThreeEvent<PointerEvent>) => {
+    if (!dragState.current) return;
+    event.stopPropagation();
+    const drag = dragState.current;
+    dragState.current = null;
+    const radialDelta = Math.max(
+      -6,
+      Math.min(
+        6,
+        (event.nativeEvent.clientX - drag.startClientX) *
+          drag.outwardSign *
+          0.12,
+      ),
     );
-    let nearest = 0;
-    let distance = Infinity;
-    design.rings.forEach((ring, index) => {
-      const nextDistance = Math.abs(ring.normalizedHeight - normalizedHeight);
-      if (nextDistance < distance) {
-        distance = nextDistance;
-        nearest = index;
-      }
-    });
-    onSelectRing(nearest);
+    if (Math.abs(radialDelta) >= 0.25) onApplyPoint(drag, radialDelta);
   };
 
   return (
@@ -75,21 +168,54 @@ function VaseModel({
         data-testid="vase-mesh"
         geometry={geometry}
         onClick={handleClick}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
         receiveShadow
       >
-        <meshStandardMaterial
-          color={new Color(design.color)}
-          metalness={0}
-          roughness={design.material === "glazedCeramic" ? 0.28 : 0.76}
+        <meshPhysicalMaterial
+          attenuationColor={FILAMENT_COLORS[design.color]}
+          attenuationDistance={2.4}
+          clearcoat={0.22}
+          clearcoatRoughness={0.55}
+          color={FILAMENT_COLORS[design.color]}
+          flatShading={design.geometryStyle !== "smooth"}
+          ior={1.42}
+          metalness={0.02}
+          opacity={0.88}
+          roughness={0.43}
+          thickness={0.8}
+          transmission={0.18}
+          transparent
+          onBeforeCompile={(shader) => {
+            shader.vertexShader =
+              `varying float vHandformedLayerY;\n${shader.vertexShader}`.replace(
+                "#include <begin_vertex>",
+                "#include <begin_vertex>\nvHandformedLayerY = position.y;",
+              );
+            shader.fragmentShader =
+              `varying float vHandformedLayerY;\n${shader.fragmentShader}`.replace(
+                "#include <dithering_fragment>",
+                "float handformedLayer = 0.985 + 0.015 * sin(vHandformedLayerY * 5.23599);\ngl_FragColor.rgb *= handformedLayer;\n#include <dithering_fragment>",
+              );
+          }}
         />
       </mesh>
-      <Line
-        color="#f6d2a8"
-        depthTest={false}
-        lineWidth={2.2}
-        points={highlightPoints}
-        renderOrder={10}
-      />
+      {shapeTool === "band" ? (
+        <Line
+          color="#f4b56f"
+          depthTest={false}
+          lineWidth={2.6}
+          points={highlightPoints}
+          renderOrder={10}
+        />
+      ) : null}
+      {localEditing ? (
+        <mesh position={regionPoint} renderOrder={12}>
+          <sphereGeometry args={[2.4, 16, 16]} />
+          <meshBasicMaterial color="#fff1bd" depthTest={false} />
+        </mesh>
+      ) : null}
     </group>
   );
 }
@@ -97,70 +223,102 @@ function VaseModel({
 export function VaseViewport({
   design,
   selectedRing,
+  selectedSector,
+  shapeTool,
+  localEditing,
+  reviewMode,
   onSelectRing,
+  onSelectRegion,
+  onApplyPoint,
 }: {
   design: VaseDesign;
   selectedRing: number;
+  selectedSector: number;
+  shapeTool: ShapeTool;
+  localEditing: boolean;
+  reviewMode: boolean;
   onSelectRing: (ringIndex: number) => void;
+  onSelectRegion: (region: SurfaceRegion) => void;
+  onApplyPoint: (region: SurfaceRegion, radialDelta: number) => void;
 }) {
   const floor = -design.height * 0.005;
+  const orbitEnabled = shapeTool === "orbit" || reviewMode;
+  const instruction = reviewMode
+    ? "360° preview · drag to inspect"
+    : shapeTool === "point"
+      ? "Hover a region · drag outward or inward"
+      : shapeTool === "band"
+        ? "Click the vase to choose a height · camera locked"
+        : "Drag to orbit · scroll to zoom";
 
   return (
-    <div className="viewport-shell" data-testid="vase-viewport">
+    <div
+      className={`viewport-shell tool-${shapeTool}`}
+      data-testid="vase-viewport"
+    >
       <Canvas
         camera={{ position: [3.5, 1.4, 4.5], fov: 34, near: 0.1, far: 100 }}
         dpr={[1, 1.75]}
         gl={{ antialias: true, outputColorSpace: SRGBColorSpace }}
-        shadows
+        shadows="basic"
       >
-        <color attach="background" args={["#ebe8df"]} />
-        <fog attach="fog" args={["#ebe8df", 7, 13]} />
+        <color attach="background" args={["#e7ecec"]} />
+        <fog attach="fog" args={["#e7ecec", 7, 13]} />
         <hemisphereLight
-          color="#fffaf0"
-          groundColor="#77746d"
-          intensity={1.7}
+          color="#ffffff"
+          groundColor="#6f7a7d"
+          intensity={1.85}
         />
         <directionalLight
           castShadow
-          color="#fff6e7"
-          intensity={3.3}
+          color="#f7fbff"
+          intensity={3.5}
           position={[-3, 5, 4]}
           shadow-bias={-0.0001}
           shadow-mapSize-height={1024}
           shadow-mapSize-width={1024}
         />
         <directionalLight
-          color="#c7d4d0"
-          intensity={1.2}
+          color="#a9d7ed"
+          intensity={1.65}
           position={[4, 1, -3]}
         />
+        <pointLight color="#d8cfff" intensity={0.75} position={[0, 3, 4]} />
         <VaseModel
           design={design}
+          localEditing={localEditing}
+          onApplyPoint={onApplyPoint}
+          onSelectRegion={onSelectRegion}
           onSelectRing={onSelectRing}
           selectedRing={selectedRing}
+          selectedSector={selectedSector}
+          shapeTool={shapeTool}
         />
         <ContactShadows
-          blur={2.4}
+          blur={2.8}
           far={5}
-          opacity={0.35}
+          opacity={0.24}
           position={[0, floor + 0.002, 0]}
           resolution={512}
           scale={7}
         />
         <Grid
-          cellColor="#b9b5aa"
+          cellColor="#b7c1c2"
           cellSize={0.25}
-          cellThickness={0.45}
+          cellThickness={0.4}
           fadeDistance={6}
           fadeStrength={1.5}
           infiniteGrid
           position={[0, floor, 0]}
-          sectionColor="#aaa69b"
+          sectionColor="#9da9ab"
           sectionSize={1}
-          sectionThickness={0.65}
+          sectionThickness={0.6}
         />
         <OrbitControls
+          autoRotate={reviewMode}
+          autoRotateSpeed={0.7}
           enablePan={false}
+          enabled={orbitEnabled}
           makeDefault
           maxDistance={8}
           maxPolarAngle={Math.PI / 2.04}
@@ -170,11 +328,10 @@ export function VaseViewport({
         />
       </Canvas>
       <div className="viewport-badge top-left">
-        <span className="h-1.5 w-1.5 rounded-full bg-[#6b8b76]" /> Live geometry
+        <span className="h-1.5 w-1.5 rounded-full bg-[#6c9bad]" /> Live
+        printable geometry
       </div>
-      <div className="viewport-badge bottom-center">
-        Click the vase to choose a height <span>·</span> Drag to orbit
-      </div>
+      <div className="viewport-badge bottom-center">{instruction}</div>
       <div className="viewport-scale" aria-hidden="true">
         <span>{design.height / 10} cm</span>
         <div />

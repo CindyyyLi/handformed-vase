@@ -1,12 +1,14 @@
-import type { VaseDesign, VaseRing } from "@/domain/vase-design";
+import {
+  LOCAL_SECTOR_COUNT,
+  type VaseDesign,
+  type VaseRing,
+} from "@/domain/vase-design";
 import type {
   CrossSectionPoint,
   MeshGenerationOptions,
   VaseMeshData,
 } from "./mesh-types";
 
-const DEFAULT_RADIAL_SEGMENTS = 96;
-const DEFAULT_HEIGHT_SEGMENTS = 64;
 const EPSILON = 0.001;
 
 interface ProfileSample {
@@ -26,7 +28,8 @@ function interpolate(a: number, b: number, amount: number): number {
 }
 
 function smoothstep(amount: number): number {
-  return amount * amount * (3 - 2 * amount);
+  const value = clamp(amount, 0, 1);
+  return value * value * (3 - 2 * value);
 }
 
 function interpolateRings(
@@ -37,7 +40,7 @@ function interpolateRings(
   const span = upper.normalizedHeight - lower.normalizedHeight;
   const rawAmount =
     span <= EPSILON ? 0 : (normalizedHeight - lower.normalizedHeight) / span;
-  const amount = smoothstep(clamp(rawAmount, 0, 1));
+  const amount = smoothstep(rawAmount);
 
   return {
     radiusX: interpolate(lower.radiusX, upper.radiusX, amount),
@@ -48,15 +51,47 @@ function interpolateRings(
   };
 }
 
+function surroundingRings(
+  design: VaseDesign,
+  normalizedHeight: number,
+): { lower: VaseRing; upper: VaseRing; amount: number } {
+  const t = clamp(normalizedHeight, 0, 1);
+  for (let index = 0; index < design.rings.length - 1; index += 1) {
+    const lower = design.rings[index];
+    const upper = design.rings[index + 1];
+    if (t >= lower.normalizedHeight && t <= upper.normalizedHeight) {
+      const span = upper.normalizedHeight - lower.normalizedHeight;
+      return {
+        lower,
+        upper,
+        amount: smoothstep(
+          span <= EPSILON ? 0 : (t - lower.normalizedHeight) / span,
+        ),
+      };
+    }
+  }
+  const last = design.rings.at(-1);
+  if (!last) throw new Error("A vase requires at least one ring.");
+  return { lower: last, upper: last, amount: 0 };
+}
+
+export function transformInfluence(
+  normalizedHeight: number,
+  influence: VaseDesign["twist"]["influence"],
+): number {
+  const t = clamp(normalizedHeight, 0, 1);
+  if (influence === "top") return smoothstep((t - 0.48) / 0.52);
+  if (influence === "middle") return Math.sin(Math.PI * t);
+  return t;
+}
+
 export function sampleProfile(
   design: VaseDesign,
   normalizedHeight: number,
 ): ProfileSample {
   const t = clamp(normalizedHeight, 0, 1);
   const lastRing = design.rings.at(-1);
-  if (!lastRing) {
-    throw new Error("A vase requires at least one ring.");
-  }
+  if (!lastRing) throw new Error("A vase requires at least one ring.");
 
   let sample: ProfileSample = {
     radiusX: lastRing.radiusX,
@@ -75,14 +110,45 @@ export function sampleProfile(
     }
   }
 
-  const taperScale = Math.max(0.2, 1 - design.taper * t);
+  const taperScale = Math.max(0.55, 1 + design.taper.amount * t);
+  const leanRadians = (design.lean.direction * Math.PI) / 180;
+  const leanAmount = design.lean.amount * smoothstep(t);
   return {
     radiusX: sample.radiusX * taperScale,
     radiusY: sample.radiusY * taperScale,
-    centerX: sample.centerX + design.lean.x * t,
-    centerY: sample.centerY + design.lean.y * t,
-    rotation: sample.rotation + design.twist * t,
+    centerX: sample.centerX + Math.cos(leanRadians) * leanAmount,
+    centerY: sample.centerY + Math.sin(leanRadians) * leanAmount,
+    rotation:
+      sample.rotation +
+      design.twist.amount * transformInfluence(t, design.twist.influence),
   };
+}
+
+function sampleRingAngularOffset(ring: VaseRing, angle: number): number {
+  const normalized =
+    (((angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2);
+  const sector = normalized * LOCAL_SECTOR_COUNT;
+  const lowerIndex = Math.floor(sector) % LOCAL_SECTOR_COUNT;
+  const upperIndex = (lowerIndex + 1) % LOCAL_SECTOR_COUNT;
+  const amount = smoothstep(sector - Math.floor(sector));
+  return interpolate(
+    ring.localOffsets[lowerIndex]?.radialOffset ?? 0,
+    ring.localOffsets[upperIndex]?.radialOffset ?? 0,
+    amount,
+  );
+}
+
+export function sampleLocalOffset(
+  design: VaseDesign,
+  normalizedHeight: number,
+  angle: number,
+): number {
+  const { lower, upper, amount } = surroundingRings(design, normalizedHeight);
+  return interpolate(
+    sampleRingAngularOffset(lower, angle),
+    sampleRingAngularOffset(upper, angle),
+    amount,
+  );
 }
 
 function signedPower(value: number, power: number): number {
@@ -95,16 +161,70 @@ function crossSectionCoordinate(
   radiusX: number,
   radiusY: number,
 ): { x: number; z: number } {
-  if (design.crossSection !== "roundedSquare") {
+  if (design.crossSection !== "square") {
     return { x: Math.cos(angle) * radiusX, z: Math.sin(angle) * radiusY };
   }
 
-  const exponent = interpolate(7.5, 2.25, design.crossSectionRoundness);
+  const normalizedCorner = clamp(
+    design.cornerRadius / (Math.min(radiusX, radiusY) * 0.55),
+    0.08,
+    0.95,
+  );
+  const exponent = interpolate(10, 2.35, normalizedCorner);
   const power = 2 / exponent;
   return {
     x: signedPower(Math.cos(angle), power) * radiusX,
     z: signedPower(Math.sin(angle), power) * radiusY,
   };
+}
+
+function rimStrength(normalizedHeight: number): number {
+  return smoothstep((normalizedHeight - 0.84) / 0.16);
+}
+
+function rimRadialOffset(
+  design: VaseDesign,
+  normalizedHeight: number,
+  baseRadius: number,
+): number {
+  const strength = rimStrength(normalizedHeight);
+  if (design.rimStyle === "flared") return baseRadius * 0.12 * strength;
+  if (design.rimStyle === "folded") {
+    return 3.5 * strength + Math.sin(strength * Math.PI) * 3;
+  }
+  return 0;
+}
+
+function baseScale(design: VaseDesign, normalizedHeight: number): number {
+  const t = clamp(normalizedHeight / 0.12, 0, 1);
+  if (design.baseStyle === "rounded") return 0.94 + 0.06 * smoothstep(t);
+  if (design.baseStyle === "footed") return 1 + 0.12 * (1 - smoothstep(t));
+  return 1;
+}
+
+export function sampleSurfaceOffset(
+  design: VaseDesign,
+  normalizedHeight: number,
+  angle: number,
+): number {
+  if (design.surface.pattern === "none" || design.surface.depth <= 0) return 0;
+  const frequency = design.surface.frequency;
+  let phase: number;
+  if (design.surface.direction === "horizontal") {
+    phase = normalizedHeight * Math.PI * 2 * frequency;
+  } else if (design.surface.direction === "spiral") {
+    phase = angle * frequency + normalizedHeight * Math.PI * 6;
+  } else {
+    phase = angle * frequency;
+  }
+
+  if (design.surface.pattern === "wideRibs") {
+    return Math.pow(0.5 + 0.5 * Math.cos(phase), 2) * design.surface.depth;
+  }
+  if (design.surface.pattern === "fineRibs") {
+    return Math.pow(0.5 + 0.5 * Math.cos(phase), 4) * design.surface.depth;
+  }
+  return (0.5 + 0.5 * Math.sin(phase)) * design.surface.depth;
 }
 
 function sectionPoint(
@@ -115,21 +235,35 @@ function sectionPoint(
   physicalHeight = normalizedHeight * design.height,
 ): CrossSectionPoint {
   const profile = sampleProfile(design, normalizedHeight);
-  const radiusX = Math.max(EPSILON, profile.radiusX - inset);
-  const radiusY = Math.max(EPSILON, profile.radiusY - inset);
+  const scale = baseScale(design, normalizedHeight);
+  const baseRadiusX = Math.max(EPSILON, profile.radiusX * scale - inset);
+  const baseRadiusY = Math.max(EPSILON, profile.radiusY * scale - inset);
+  const localOffset = sampleLocalOffset(design, normalizedHeight, angle);
+  const patternOffset =
+    inset > 0 ? 0 : sampleSurfaceOffset(design, normalizedHeight, angle);
+  const rimOffset = rimRadialOffset(
+    design,
+    normalizedHeight,
+    Math.min(baseRadiusX, baseRadiusY),
+  );
+  const radialOffset = localOffset + patternOffset + rimOffset;
   const local = crossSectionCoordinate(
     design,
     angle,
-    radiusX,
-    design.crossSection === "round" ? radiusX : radiusY,
+    Math.max(EPSILON, baseRadiusX + radialOffset),
+    Math.max(EPSILON, baseRadiusY + radialOffset),
   );
   const rotation = (profile.rotation * Math.PI) / 180;
   const cosine = Math.cos(rotation);
   const sine = Math.sin(rotation);
+  const wavyHeight =
+    design.rimStyle === "wavy"
+      ? Math.sin(angle * 3) * 3 * rimStrength(normalizedHeight)
+      : 0;
 
   return {
     x: local.x * cosine - local.z * sine + profile.centerX,
-    y: physicalHeight,
+    y: physicalHeight + wavyHeight,
     z: local.x * sine + local.z * cosine + profile.centerY,
   };
 }
@@ -137,7 +271,7 @@ function sectionPoint(
 export function getCrossSectionPoints(
   design: VaseDesign,
   normalizedHeight: number,
-  radialSegments = DEFAULT_RADIAL_SEGMENTS,
+  radialSegments = 96,
   inset = 0,
 ): CrossSectionPoint[] {
   const points: CrossSectionPoint[] = [];
@@ -205,18 +339,32 @@ function computeBounds(positions: number[]): VaseMeshData["bounds"] {
   return { min: minimum, max: maximum };
 }
 
+function resolvedSegments(
+  design: VaseDesign,
+  options: MeshGenerationOptions,
+): { radialSegments: number; heightSegments: number } {
+  const styleSegments = {
+    smooth: { radial: 96, height: 64 },
+    faceted: { radial: 40, height: 40 },
+    lowPoly: { radial: 16, height: 18 },
+  }[design.geometryStyle];
+  return {
+    radialSegments: Math.max(
+      12,
+      Math.floor(options.radialSegments ?? styleSegments.radial),
+    ),
+    heightSegments: Math.max(
+      4,
+      Math.floor(options.heightSegments ?? styleSegments.height),
+    ),
+  };
+}
+
 export function generateVaseMesh(
   design: VaseDesign,
   options: MeshGenerationOptions = {},
 ): VaseMeshData {
-  const radialSegments = Math.max(
-    12,
-    Math.floor(options.radialSegments ?? DEFAULT_RADIAL_SEGMENTS),
-  );
-  const heightSegments = Math.max(
-    4,
-    Math.floor(options.heightSegments ?? DEFAULT_HEIGHT_SEGMENTS),
-  );
+  const { radialSegments, heightSegments } = resolvedSegments(design, options);
   const positions: number[] = [];
   const indices: number[] = [];
   const outerRows: number[][] = [];

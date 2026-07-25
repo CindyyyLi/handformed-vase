@@ -1,57 +1,77 @@
 import Link from "next/link";
 
+export const STUDIO_STEPS = [
+  "base",
+  "shape",
+  "transform",
+  "surface",
+  "finish",
+  "review",
+] as const;
+
+export type StudioStep = (typeof STUDIO_STEPS)[number];
+
 interface StudioHeaderProps {
+  activeStep: StudioStep;
   canUndo: boolean;
   canRedo: boolean;
   saved: boolean;
+  onStepChange: (step: StudioStep) => void;
   onUndo: () => void;
   onRedo: () => void;
   onReset: () => void;
   onSave: () => void;
 }
 
-const steps = ["Base", "Shape", "Transform", "Surface", "Finish"];
-
 export function StudioHeader({
+  activeStep,
   canUndo,
   canRedo,
   saved,
+  onStepChange,
   onUndo,
   onRedo,
   onReset,
   onSave,
 }: StudioHeaderProps) {
+  const activeIndex = STUDIO_STEPS.indexOf(activeStep);
   return (
-    <header className="flex h-[74px] shrink-0 items-center border-b border-[#dedbd2] bg-[#f8f6f0] px-5">
-      <Link className="wordmark w-[250px]" href="/">
+    <header className="studio-header">
+      <Link className="wordmark studio-wordmark" href="/">
         Handformed<span className="brand-dot">.</span>
       </Link>
-      <nav
-        className="flex flex-1 items-center justify-center gap-1"
-        aria-label="Design steps"
-      >
-        {steps.map((step, index) => (
-          <div className="flex items-center" key={step}>
-            <span
-              className={`rounded-full px-3 py-2 text-[10px] font-bold uppercase tracking-[0.15em] ${
-                index === 1 ? "bg-[#292b27] text-white" : "text-[#85877f]"
+      <nav className="studio-steps" aria-label="Design steps">
+        {STUDIO_STEPS.map((step, index) => (
+          <div className="studio-step-wrap" key={step}>
+            <button
+              aria-current={activeStep === step ? "step" : undefined}
+              className={`studio-step ${
+                activeStep === step
+                  ? "active"
+                  : index < activeIndex
+                    ? "complete"
+                    : ""
               }`}
+              data-testid={`step-${step}`}
+              onClick={() => onStepChange(step)}
+              type="button"
             >
               {step}
-            </span>
-            {index < steps.length - 1 && (
-              <span className="mx-1 h-px w-4 bg-[#d5d2c9]" />
-            )}
+            </button>
+            {index < STUDIO_STEPS.length - 1 ? (
+              <span className="studio-step-line" />
+            ) : null}
           </div>
         ))}
       </nav>
-      <div className="flex w-[330px] items-center justify-end gap-2">
+      <div className="studio-actions">
         <button
           className="studio-icon-button"
           disabled={!canUndo}
           onClick={onUndo}
           aria-label="Undo"
           data-testid="undo-button"
+          type="button"
         >
           ↶
         </button>
@@ -61,14 +81,15 @@ export function StudioHeader({
           onClick={onRedo}
           aria-label="Redo"
           data-testid="redo-button"
+          type="button"
         >
           ↷
         </button>
-        <button className="studio-text-button" onClick={onReset}>
+        <button className="studio-text-button" onClick={onReset} type="button">
           Reset
         </button>
-        <button className="studio-save-button" onClick={onSave}>
-          {saved ? "Saved" : "Save locally"}
+        <button className="studio-save-button" onClick={onSave} type="button">
+          {saved ? "Saved" : "Save design"}
         </button>
       </div>
     </header>

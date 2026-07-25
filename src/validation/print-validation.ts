@@ -2,7 +2,7 @@ import type { VaseDesign } from "@/domain/vase-design";
 import type { VaseMeshData } from "@/geometry/mesh-types";
 
 export type PrintStatus =
-  "Print Ready" | "Adjusted or Warning" | "Cannot Apply";
+  "Print Ready" | "Warning — Adjusted for Printing" | "Cannot Apply";
 export type ValidationLevel = "warning" | "error";
 
 export interface ValidationMessage {
@@ -16,10 +16,15 @@ export interface PrintValidationResult {
   messages: ValidationMessage[];
 }
 
-const MINIMUM_WALL_THICKNESS = 2.4;
-const MINIMUM_BASE_THICKNESS = 3;
-const MINIMUM_OPENING_WIDTH = 20;
-const MAXIMUM_PRINT_DIMENSION = 250;
+export const PRINT_LIMITS = {
+  minimumWallThickness: 2.4,
+  minimumBaseThickness: 3,
+  minimumOpeningWidth: 20,
+  maximumPrintDimension: 250,
+  maximumPatternDepth: 2.4,
+  minimumCornerRadius: 4,
+  maximumLocalIndentation: 9,
+} as const;
 
 function message(
   messages: ValidationMessage[],
@@ -36,7 +41,7 @@ export function validatePrint(
 ): PrintValidationResult {
   const messages: ValidationMessage[] = [];
 
-  if (design.wallThickness < MINIMUM_WALL_THICKNESS) {
+  if (design.wallThickness < PRINT_LIMITS.minimumWallThickness) {
     message(
       messages,
       "wall-thin",
@@ -44,7 +49,7 @@ export function validatePrint(
       "Increase the wall thickness to at least 2.4 mm.",
     );
   }
-  if (design.baseThickness < MINIMUM_BASE_THICKNESS) {
+  if (design.baseThickness < PRINT_LIMITS.minimumBaseThickness) {
     message(
       messages,
       "base-thin",
@@ -53,8 +58,8 @@ export function validatePrint(
     );
   }
   if (
-    design.height > MAXIMUM_PRINT_DIMENSION ||
-    design.maxWidth > MAXIMUM_PRINT_DIMENSION
+    design.height > PRINT_LIMITS.maximumPrintDimension ||
+    design.maxWidth > PRINT_LIMITS.maximumPrintDimension
   ) {
     message(
       messages,
@@ -66,9 +71,11 @@ export function validatePrint(
 
   const rim = design.rings.at(-1);
   if (rim) {
+    const taperScale = 1 + design.taper.amount;
     const openingWidth =
-      Math.min(rim.radiusX, rim.radiusY) * 2 - design.wallThickness * 2;
-    if (openingWidth < MINIMUM_OPENING_WIDTH) {
+      Math.min(rim.radiusX, rim.radiusY) * taperScale * 2 -
+      design.wallThickness * 2;
+    if (openingWidth < PRINT_LIMITS.minimumOpeningWidth) {
       message(
         messages,
         "opening-narrow",
@@ -104,6 +111,20 @@ export function validatePrint(
       break;
     }
 
+    const deepestIndent = Math.min(
+      0,
+      ...ring.localOffsets.map((offset) => offset.radialOffset),
+    );
+    if (deepestIndent < -PRINT_LIMITS.maximumLocalIndentation) {
+      message(
+        messages,
+        "local-indentation",
+        "warning",
+        "A local indentation was softened to protect the inner wall.",
+      );
+      break;
+    }
+
     const previous = design.rings[index - 1];
     if (
       previous &&
@@ -120,35 +141,72 @@ export function validatePrint(
     }
   }
 
-  const leanDistance = Math.hypot(design.lean.x, design.lean.y);
-  const baseRadius = design.rings[0]
-    ? Math.min(design.rings[0].radiusX, design.rings[0].radiusY)
+  if (
+    design.crossSection === "square" &&
+    design.cornerRadius < PRINT_LIMITS.minimumCornerRadius
+  ) {
+    message(
+      messages,
+      "corner-sharp",
+      "warning",
+      "The square corners were kept rounded enough for a reliable print.",
+    );
+  }
+
+  if (design.surface.depth > PRINT_LIMITS.maximumPatternDepth) {
+    message(
+      messages,
+      "pattern-deep",
+      "error",
+      "Reduce the surface depth to 2.4 mm or less.",
+    );
+  }
+
+  const baseRing = design.rings[0];
+  const baseRadius = baseRing
+    ? Math.min(baseRing.radiusX, baseRing.radiusY) *
+      (design.baseStyle === "footed" ? 1.12 : 1)
     : 0;
-  if (leanDistance > baseRadius * 0.45) {
+  if (design.lean.amount > baseRadius * 0.72) {
+    message(
+      messages,
+      "excessive-lean",
+      "error",
+      "Reduce the lean so the center of mass stays over the base.",
+    );
+  } else if (design.lean.amount > baseRadius * 0.42) {
     message(
       messages,
       "excessive-lean",
       "warning",
-      "Reduce the lean or widen the base for better balance.",
+      "The lean is close to the stable printing limit.",
     );
   }
 
   const widestRadius = Math.max(
     ...design.rings.flatMap((ring) => [ring.radiusX, ring.radiusY]),
   );
-  if (baseRadius < widestRadius * 0.55) {
+  if (
+    baseRadius < widestRadius * 0.55 ||
+    (baseRing && Math.hypot(baseRing.centerX, baseRing.centerY) > 2)
+  ) {
     message(
       messages,
       "unstable-base",
       "warning",
-      "Widen the base to make the vase more stable.",
+      "Widen or recenter the base to make the vase more stable.",
     );
   }
 
   if (
     mesh &&
     (![...mesh.positions, ...mesh.normals].every(Number.isFinite) ||
-      mesh.indices.some((index) => !Number.isInteger(index) || index < 0))
+      mesh.indices.some(
+        (index) =>
+          !Number.isInteger(index) ||
+          index < 0 ||
+          index >= mesh.positions.length / 3,
+      ))
   ) {
     message(
       messages,
@@ -162,7 +220,10 @@ export function validatePrint(
     const meshWidth = mesh.bounds.max[0] - mesh.bounds.min[0];
     const meshHeight = mesh.bounds.max[1] - mesh.bounds.min[1];
     const meshDepth = mesh.bounds.max[2] - mesh.bounds.min[2];
-    if (Math.max(meshWidth, meshHeight, meshDepth) > MAXIMUM_PRINT_DIMENSION) {
+    if (
+      Math.max(meshWidth, meshHeight, meshDepth) >
+      PRINT_LIMITS.maximumPrintDimension
+    ) {
       message(
         messages,
         "mesh-too-large",
@@ -175,7 +236,7 @@ export function validatePrint(
   const status: PrintStatus = messages.some((entry) => entry.level === "error")
     ? "Cannot Apply"
     : messages.length > 0
-      ? "Adjusted or Warning"
+      ? "Warning — Adjusted for Printing"
       : "Print Ready";
 
   return { status, messages };

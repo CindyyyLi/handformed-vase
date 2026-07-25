@@ -1,4 +1,5 @@
 import {
+  createLocalOffsets,
   SCHEMA_VERSION,
   type VaseDesign,
   vaseDesignSchema,
@@ -15,7 +16,7 @@ export function createDefaultVaseDesign(): VaseDesign {
     wallThickness: 2.8,
     baseThickness: 4,
     crossSection: "round",
-    crossSectionRoundness: 0.72,
+    cornerRadius: 9,
     rings: radii.map((radius, index) => ({
       normalizedHeight: index / (radii.length - 1),
       radiusX: radius,
@@ -23,17 +24,22 @@ export function createDefaultVaseDesign(): VaseDesign {
       centerX: 0,
       centerY: 0,
       rotation: 0,
-      localOffsets: [],
+      localOffsets: createLocalOffsets(),
     })),
-    twist: 0,
-    lean: { x: 0, y: 0 },
-    taper: 0,
+    twist: { amount: 0, influence: "whole" },
+    lean: { amount: 0, direction: 0 },
+    taper: { amount: 0 },
     geometryStyle: "smooth",
-    surfacePattern: "none",
-    rimType: "soft",
-    baseType: "flat",
-    color: "#b96f4d",
-    material: "matteCeramic",
+    surface: {
+      pattern: "none",
+      frequency: 8,
+      depth: 0,
+      direction: "vertical",
+    },
+    rimStyle: "straight",
+    baseStyle: "flat",
+    color: "frostClear",
+    material: "translucentPLA",
   });
 }
 

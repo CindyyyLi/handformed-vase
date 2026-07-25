@@ -1,6 +1,8 @@
 import type { VaseDesign } from "@/domain/vase-design";
 import type { EditorCommand } from "@/editor/commands";
+import { generateVaseMesh } from "@/geometry/vase-mesh";
 import type { PrintValidationResult } from "@/validation/print-validation";
+import { useMemo } from "react";
 import { PanelSection, RangeControl } from "./ControlPrimitives";
 
 interface PrintPanelProps {
@@ -11,8 +13,8 @@ interface PrintPanelProps {
 }
 
 function statusColor(status: PrintValidationResult["status"]): string {
-  if (status === "Print Ready") return "bg-[#56715f]";
-  if (status === "Adjusted or Warning") return "bg-[#b28243]";
+  if (status === "Print Ready") return "bg-[#5f8973]";
+  if (status === "Warning — Adjusted for Printing") return "bg-[#b78b48]";
   return "bg-[#a55347]";
 }
 
@@ -22,6 +24,19 @@ export function PrintPanel({
   emit,
   onExport,
 }: PrintPanelProps) {
+  const mesh = useMemo(
+    () => generateVaseMesh(design, { radialSegments: 32, heightSegments: 32 }),
+    [design],
+  );
+  const width = Math.max(
+    mesh.bounds.max[0] - mesh.bounds.min[0],
+    mesh.bounds.max[2] - mesh.bounds.min[2],
+  );
+  const rim = design.rings.at(-1)!;
+  const opening =
+    Math.min(rim.radiusX, rim.radiusY) * (1 + design.taper.amount) * 2 -
+    design.wallThickness * 2;
+
   return (
     <aside className="studio-panel right-panel" aria-label="Print controls">
       <PanelSection eyebrow="Object" title="Real dimensions">
@@ -32,11 +47,15 @@ export function PrintPanel({
           </div>
           <div className="dimension-row">
             <dt>Maximum width</dt>
-            <dd>{(design.maxWidth / 10).toFixed(1)} cm</dd>
+            <dd>{(width / 10).toFixed(1)} cm</dd>
+          </div>
+          <div className="dimension-row">
+            <dt>Opening width</dt>
+            <dd>{Math.max(0, opening).toFixed(1)} mm</dd>
           </div>
           <div className="dimension-row">
             <dt>Material</dt>
-            <dd>Matte ceramic</dd>
+            <dd>Translucent PLA</dd>
           </div>
         </dl>
       </PanelSection>
@@ -51,6 +70,7 @@ export function PrintPanel({
               emit({ type: "SET_DIMENSIONS", dimensions: { wallThickness } })
             }
             step={0.1}
+            testId="wall-thickness"
             unit=" mm"
             value={design.wallThickness}
           />
@@ -62,6 +82,7 @@ export function PrintPanel({
               emit({ type: "SET_DIMENSIONS", dimensions: { baseThickness } })
             }
             step={0.5}
+            testId="base-thickness"
             unit=" mm"
             value={design.baseThickness}
           />
@@ -70,27 +91,27 @@ export function PrintPanel({
 
       <PanelSection eyebrow="Live check" title="Print status">
         <div
-          className="rounded-xl border border-[#dedbd2] bg-[#fffdfa] p-3"
+          className="rounded-xl border border-[#d9dddc] bg-[#fbfdfc] p-3"
           data-testid="print-status"
         >
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-start gap-2.5">
             <span
-              className={`h-2.5 w-2.5 rounded-full ${statusColor(validation.status)}`}
+              className={`mt-1 h-2.5 w-2.5 shrink-0 rounded-full ${statusColor(validation.status)}`}
             />
-            <strong className="text-[12px] font-semibold">
+            <strong className="text-[11px] font-semibold leading-snug">
               {validation.status}
             </strong>
           </div>
-          <div className="mt-3 border-t border-[#ece8df] pt-3">
+          <div className="mt-3 border-t border-[#e5eae9] pt-3">
             {validation.messages.length === 0 ? (
-              <p className="text-[10px] leading-relaxed text-[#777970]">
+              <p className="text-[10px] leading-relaxed text-[#727b7c]">
                 The form fits the current print guidelines.
               </p>
             ) : (
               <ul className="space-y-2">
-                {validation.messages.slice(0, 3).map((entry) => (
+                {validation.messages.slice(0, 4).map((entry) => (
                   <li
-                    className="flex gap-2 text-[10px] leading-relaxed text-[#777970]"
+                    className="flex gap-2 text-[9px] leading-relaxed text-[#727b7c]"
                     key={entry.code}
                   >
                     <span aria-hidden="true">—</span>
@@ -105,18 +126,16 @@ export function PrintPanel({
 
       <div className="mt-auto p-5">
         <button
-          className="w-full rounded-full bg-[#292b27] px-5 py-3.5 text-[11px] font-semibold text-white transition hover:bg-[#8f4f35] disabled:cursor-not-allowed disabled:opacity-50"
+          className="export-button"
+          data-testid="export-stl"
           disabled={validation.status === "Cannot Apply"}
           onClick={onExport}
           type="button"
         >
-          Export STL{" "}
-          <span className="ml-3" aria-hidden="true">
-            ↓
-          </span>
+          Export STL <span aria-hidden="true">↓</span>
         </button>
-        <p className="mt-2 text-center text-[9px] text-[#999b94]">
-          Millimetres · Open in your slicer
+        <p className="mt-2 text-center text-[9px] text-[#929a9a]">
+          Millimetres · Printable geometry
         </p>
       </div>
     </aside>

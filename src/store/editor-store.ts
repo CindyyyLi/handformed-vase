@@ -11,7 +11,8 @@ import {
 } from "@/validation/print-validation";
 import { create } from "zustand";
 
-const STORAGE_KEY = "handformed:vase-design:v1";
+export const STORAGE_KEY = "handformed:vase-design:v2";
+export const LEGACY_STORAGE_KEY = "handformed:vase-design:v1";
 
 function validationFor(design: VaseDesign): PrintValidationResult {
   try {
@@ -34,15 +35,28 @@ function validationFor(design: VaseDesign): PrintValidationResult {
   }
 }
 
+function persistDesign(design: VaseDesign): boolean {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(design));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 interface EditorStore extends EditorHistory {
   validation: PrintValidationResult;
   selectedRing: number;
   falloff: number;
+  angularFalloff: number;
+  selectedSector: number;
   lastSavedAt: number | null;
   isInitialized: boolean;
   dispatch: (command: EditorCommand) => void;
   selectRing: (ringIndex: number) => void;
+  selectSector: (sectorIndex: number) => void;
   setFalloff: (falloff: number) => void;
+  setAngularFalloff: (falloff: number) => void;
   saveLocally: () => boolean;
   loadLocally: () => boolean;
 }
@@ -56,13 +70,16 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   validation: validationFor(initialDesign),
   selectedRing: Math.floor(initialDesign.rings.length / 2),
   falloff: 0.45,
+  angularFalloff: 0.45,
+  selectedSector: 0,
   lastSavedAt: null,
   isInitialized: false,
 
   dispatch: (command) => {
     set((state) => {
       const next = reduceEditorHistory(state, command);
-      if (next === state) return state;
+      if (next.present === state.present) return state;
+      persistDesign(next.present);
       return {
         ...next,
         validation: validationFor(next.present),
@@ -70,6 +87,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
           state.selectedRing,
           next.present.rings.length - 1,
         ),
+        lastSavedAt: Date.now(),
       };
     });
   },
@@ -81,26 +99,31 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       ),
     })),
 
+  selectSector: (sectorIndex) =>
+    set({ selectedSector: ((Math.round(sectorIndex) % 16) + 16) % 16 }),
+
   setFalloff: (falloff) => set({ falloff: Math.min(1, Math.max(0, falloff)) }),
 
+  setAngularFalloff: (falloff) =>
+    set({ angularFalloff: Math.min(1, Math.max(0, falloff)) }),
+
   saveLocally: () => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(get().present));
-      set({ lastSavedAt: Date.now() });
-      return true;
-    } catch {
-      return false;
-    }
+    const success = persistDesign(get().present);
+    if (success) set({ lastSavedAt: Date.now() });
+    return success;
   },
 
   loadLocally: () => {
     try {
-      const saved = localStorage.getItem(STORAGE_KEY);
+      const current = localStorage.getItem(STORAGE_KEY);
+      const legacy = current ? null : localStorage.getItem(LEGACY_STORAGE_KEY);
+      const saved = current ?? legacy;
       if (!saved) {
         set({ isInitialized: true });
         return false;
       }
       const design = parseVaseDesign(JSON.parse(saved));
+      persistDesign(design);
       set({
         present: design,
         past: [],

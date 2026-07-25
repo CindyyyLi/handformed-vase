@@ -7,9 +7,32 @@ import { useEditorStore } from "@/store/editor-store";
 import { useEffect, useMemo, useState } from "react";
 import { PrintPanel } from "./PrintPanel";
 import { RingEditor } from "./RingEditor";
-import { ShapePanel } from "./ShapePanel";
-import { StudioHeader } from "./StudioHeader";
-import { VaseViewport } from "./VaseViewport";
+import { StepPanel, type BandScope, type ShapeTool } from "./StepPanel";
+import { STUDIO_STEPS, StudioHeader, type StudioStep } from "./StudioHeader";
+import { VaseViewport, type SurfaceRegion } from "./VaseViewport";
+
+const stepCopy: Record<Exclude<StudioStep, "shape">, [string, string]> = {
+  base: [
+    "Set a dependable starting form",
+    "Wheel stays round and direct. Freeform adds Round, Oval, and printable Square starting sections.",
+  ],
+  transform: [
+    "Transform without losing editability",
+    "Twist, lean, and taper are evaluated parametrically over height and remain fully undoable.",
+  ],
+  surface: [
+    "Build detail into the mesh",
+    "Geometry styles and patterns are regenerated in the printable model and included in STL export.",
+  ],
+  finish: [
+    "Finish the printable object",
+    "Rim and base profiles stay connected while translucent PLA color controls only the visual finish.",
+  ],
+  review: [
+    "Inspect every angle",
+    "The camera rotates automatically; dimensions and the current print status remain live.",
+  ],
+};
 
 export function StudioEditor() {
   const {
@@ -18,11 +41,15 @@ export function StudioEditor() {
     future,
     validation,
     selectedRing,
+    selectedSector,
     falloff,
+    angularFalloff,
     isInitialized,
     dispatch,
     selectRing,
+    selectSector,
     setFalloff,
+    setAngularFalloff,
     saveLocally,
     loadLocally,
   } = useEditorStore();
@@ -31,6 +58,9 @@ export function StudioEditor() {
     [dispatch],
   );
   const [saved, setSaved] = useState(false);
+  const [activeStep, setActiveStep] = useState<StudioStep>("base");
+  const [shapeTool, setShapeTool] = useState<ShapeTool>("band");
+  const [bandScope, setBandScope] = useState<BandScope>("all");
 
   useEffect(() => {
     loadLocally();
@@ -56,6 +86,34 @@ export function StudioEditor() {
     URL.revokeObjectURL(url);
   };
 
+  const handleReset = () => {
+    adapter.emit({ type: "RESET_DESIGN" });
+    setActiveStep("base");
+    setShapeTool("band");
+    setBandScope("all");
+  };
+
+  const activeIndex = STUDIO_STEPS.indexOf(activeStep);
+  const previousStep = activeIndex > 0 ? STUDIO_STEPS[activeIndex - 1] : null;
+  const nextStep =
+    activeIndex < STUDIO_STEPS.length - 1
+      ? STUDIO_STEPS[activeIndex + 1]
+      : null;
+  const effectiveShapeTool: ShapeTool =
+    design.mode === "wheel" && shapeTool === "point" ? "band" : shapeTool;
+  const viewportTool: ShapeTool =
+    activeStep === "shape" ? effectiveShapeTool : "orbit";
+  const localEditing =
+    activeStep === "shape" &&
+    design.mode === "freeform" &&
+    (effectiveShapeTool === "point" ||
+      (effectiveShapeTool === "band" && bandScope === "current"));
+
+  const handleSelectRegion = (region: SurfaceRegion) => {
+    selectRing(region.ringIndex);
+    selectSector(region.sectorIndex);
+  };
+
   return (
     <main
       className="studio-app"
@@ -63,30 +121,100 @@ export function StudioEditor() {
       data-testid="studio-app"
     >
       <StudioHeader
+        activeStep={activeStep}
         canRedo={future.length > 0}
         canUndo={past.length > 0}
         onRedo={() => adapter.emit({ type: "REDO" })}
-        onReset={() => adapter.emit({ type: "RESET_DESIGN" })}
+        onReset={handleReset}
         onSave={handleSave}
+        onStepChange={setActiveStep}
         onUndo={() => adapter.emit({ type: "UNDO" })}
         saved={saved}
       />
       <div className="studio-workspace">
-        <ShapePanel design={design} emit={adapter.emit} />
+        <StepPanel
+          bandScope={bandScope}
+          design={design}
+          emit={adapter.emit}
+          onBackToEdit={() => setActiveStep("finish")}
+          onBandScopeChange={setBandScope}
+          onExport={handleExport}
+          onSave={handleSave}
+          onShapeToolChange={setShapeTool}
+          shapeTool={effectiveShapeTool}
+          step={activeStep}
+          validation={validation}
+        />
         <section className="studio-center" aria-label="3D vase editor">
           <VaseViewport
             design={design}
+            localEditing={localEditing}
+            onApplyPoint={(region, radialDelta) =>
+              adapter.emit({
+                type: "APPLY_LOCAL_OFFSET",
+                ...region,
+                radialDelta,
+                verticalFalloff: falloff,
+                angularFalloff,
+              })
+            }
+            onSelectRegion={handleSelectRegion}
             onSelectRing={selectRing}
+            reviewMode={activeStep === "review"}
             selectedRing={selectedRing}
+            selectedSector={selectedSector}
+            shapeTool={viewportTool}
           />
-          <RingEditor
-            design={design}
-            emit={adapter.emit}
-            falloff={falloff}
-            onFalloffChange={setFalloff}
-            onSelectRing={selectRing}
-            selectedRing={selectedRing}
-          />
+          <div className="studio-bottom">
+            {activeStep === "shape" ? (
+              <RingEditor
+                angularFalloff={angularFalloff}
+                bandScope={bandScope}
+                design={design}
+                emit={adapter.emit}
+                falloff={falloff}
+                onAngularFalloffChange={setAngularFalloff}
+                onFalloffChange={setFalloff}
+                onSelectRing={selectRing}
+                selectedRing={selectedRing}
+                selectedSector={selectedSector}
+                shapeTool={effectiveShapeTool}
+              />
+            ) : (
+              <section className="step-footer-copy">
+                <p>
+                  {activeStep === "review"
+                    ? "360° review"
+                    : `Step ${activeIndex + 1} of 6`}
+                </p>
+                <h2>{stepCopy[activeStep][0]}</h2>
+                <span>{stepCopy[activeStep][1]}</span>
+              </section>
+            )}
+            <nav className="step-navigation" aria-label="Step navigation">
+              <button
+                disabled={!previousStep}
+                onClick={() => previousStep && setActiveStep(previousStep)}
+                type="button"
+              >
+                ← Back
+              </button>
+              {nextStep ? (
+                <button
+                  className="next"
+                  data-testid="next-step"
+                  onClick={() => setActiveStep(nextStep)}
+                  type="button"
+                >
+                  Next: {nextStep} →
+                </button>
+              ) : (
+                <button onClick={() => setActiveStep("finish")} type="button">
+                  Back to Edit
+                </button>
+              )}
+            </nav>
+          </div>
         </section>
         <PrintPanel
           design={design}

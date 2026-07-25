@@ -1,6 +1,8 @@
 # Handformed
 
-Handformed is a desktop-first parametric studio for designing expressive, 3D-printable vases. Phase 1 uses mouse and UI controls; future gesture input can dispatch the same serializable editor commands without changing the geometry engine.
+Handformed is a desktop-first parametric studio for designing expressive,
+3D-printable vases. Phase 2 provides a complete mouse-based workflow while
+keeping the editor ready for a future gesture adapter.
 
 ## Run locally
 
@@ -9,7 +11,32 @@ npm install
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000), then choose **Start designing**.
+Open [http://localhost:3000](http://localhost:3000), then choose **Start
+designing**.
+
+## Studio workflow
+
+The editor follows one continuous flow while keeping the Three.js viewport and
+camera mounted:
+
+`Base → Shape → Transform → Surface → Finish → Review`
+
+- **Base** separates the round, rotationally symmetric Wheel experience from
+  Freeform Round, Oval, and printable Square starting sections.
+- **Shape** provides Band editing in both modes and a 16-sector parametric Point
+  tool in Freeform. Orbit is an explicit, non-editing interaction mode.
+- **Transform** applies height-dependent Twist, Lean, and Taper without rewriting
+  source mesh vertices.
+- **Surface** changes actual printable resolution and adds deterministic ribs or
+  waves to both the viewport and exported STL.
+- **Finish** generates connected rim and stable base profiles, then previews six
+  translucent PLA tints with a separate visual layer-line treatment.
+- **Review** provides a rotating preview, production dimensions, a complete
+  design summary, current warnings, local save, and STL export.
+
+Print validation remains visible throughout the workflow. Every committed
+design edit is serializable, undoable, persisted locally, regenerated, and
+revalidated.
 
 ## Quality checks
 
@@ -25,17 +52,38 @@ npm run build
 
 ## Architecture
 
-- `src/domain` — versioned Zod schema and default `VaseDesign`
-- `src/geometry` — framework-independent cross-section sampling and deterministic mesh generation
-- `src/editor` — serializable commands plus bounded undo/redo history
-- `src/validation` — customer-facing print checks; auto-fixes are kept separate
+- `src/domain` — versioned Zod schema, Phase 1 migration, and default
+  `VaseDesign`
+- `src/geometry` — framework-independent sampling and deterministic closed mesh
+  generation
+- `src/editor` — serializable command reducer plus bounded undo/redo history
+- `src/validation` — customer-facing print checks; auto-fixes remain separate
 - `src/export` — browser-safe ASCII STL conversion
-- `src/store` — Zustand editor state, derived validation, history, and local persistence
-- `src/input` — command adapter boundary shared by UI and future gesture input
-- `src/components/studio` — 3D presentation and focused control panels
+- `src/store` — Zustand history, derived validation, automatic local
+  persistence, and UI selection state
+- `src/input` — command adapter boundary shared by mouse UI and future gesture
+  input
+- `src/components/studio` — persistent viewport, six workflow panels, and
+  contextual mouse tools
 
-The editable source of truth is always `VaseDesign`, never the generated vertex array. The full edit path is:
+The editable source of truth is always `VaseDesign`, never the generated vertex
+array. The complete edit path is:
 
-`Input → command → VaseDesign → mesh regeneration → validation → rendering`
+`Input → command → VaseDesign → mesh regeneration → validation → rendering/export`
 
-Measurements are stored in millimetres. Saved data is parsed through the current schema version before entering editor state.
+Measurements are stored in millimetres. Surface point edits are stored as
+smooth ring-local angular offsets across 16 fixed sectors. Mesh style, surface
+pattern, rim, and base parameters are evaluated deterministically by the same
+generator used for STL export. The translucent filament shader and visual FDM
+layer lines are presentation-only and do not alter printable geometry.
+
+Phase 1 local saves under `handformed:vase-design:v1` are migrated to schema
+version 2 on load and then written to `handformed:vase-design:v2`. Invalid saved
+data is ignored without replacing the current default design.
+
+## Intentionally deferred
+
+MediaPipe, camera access, hand gestures, authentication, database storage,
+checkout, Voronoi patterns, voxel sculpting, holes, handles, and additional
+manufacturing materials remain out of scope until the mouse editor and their
+print-strength requirements are ready.
