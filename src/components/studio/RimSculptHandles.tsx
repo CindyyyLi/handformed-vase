@@ -6,13 +6,18 @@ import type { DesignCommand } from "@/editor/commands";
 import {
   getCrossSectionPoint,
   getCrossSectionPoints,
-  sampleProfile,
 } from "@/geometry/vase-mesh";
+import { createSpineFrames, rimNormal } from "@/geometry/rim-spine";
+import type {
+  InteractionController,
+  InteractionSource,
+} from "@/input/interaction-controller";
 import {
-  createSpineFrames,
-  rimNormal,
-  rotateFrame,
-} from "@/geometry/rim-spine";
+  createRimDragContext,
+  updateRimDrag,
+  type RimDragContext,
+  type RimInteractionTarget,
+} from "@/input/modeling-interactions";
 import { Line } from "@react-three/drei";
 import { type ThreeEvent, useThree } from "@react-three/fiber";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -23,17 +28,9 @@ type ResizeAxis = "x" | "z";
 
 interface DragState {
   pointerId: number;
-  mode: RimMode;
-  startClientX: number;
-  startClientY: number;
-  startOffset: VaseDesign["rim"]["offset"];
-  startTilt: VaseDesign["rim"]["tilt"];
-  startScale: VaseDesign["rim"]["scale"];
-  startSculptOffset?: VaseDesign["rim"]["sculptPoints"][number]["offset"];
-  sculptPointId?: string;
-  resizeAxis?: ResizeAxis;
-  resizeSign?: number;
-  pending: DesignCommand | null;
+  source: InteractionSource;
+  interactionId: string;
+  context: RimDragContext;
 }
 
 function tuple(vector: {
@@ -51,8 +48,9 @@ export function RimSculptHandles({
   active,
   selectedPointId,
   onSelectPoint,
-  onPreview,
   onCommit,
+  interactionController,
+  gestureHoveredHandle,
 }: {
   design: VaseDesign;
   mode: RimMode;
@@ -60,8 +58,9 @@ export function RimSculptHandles({
   active: boolean;
   selectedPointId: string | null;
   onSelectPoint: (pointId: string | null) => void;
-  onPreview: (command: DesignCommand | null) => void;
   onCommit: (command: DesignCommand) => void;
+  interactionController: InteractionController;
+  gestureHoveredHandle?: string | null;
 }) {
   const { camera } = useThree();
   const drag = useRef<DragState | null>(null);
@@ -81,14 +80,6 @@ export function RimSculptHandles({
   );
   const cardinal = useMemo(
     () => getCrossSectionPoints(design, 1, 4).slice(0, -1),
-    [design],
-  );
-  const frame = useMemo(
-    () =>
-      rotateFrame(
-        createSpineFrames(design, [1])[0],
-        sampleProfile(design, 1).rotation,
-      ),
     [design],
   );
   const selectedPoint =
@@ -115,11 +106,16 @@ export function RimSculptHandles({
   }, [design, selectedPoint]);
 
   const cancelDrag = useCallback(() => {
+    if (drag.current) {
+      interactionController.cancelInteraction(
+        drag.current.source,
+        drag.current.interactionId,
+      );
+    }
     drag.current = null;
     setHoveredHandle(null);
     setDraggedHandle(null);
-    onPreview(null);
-  }, [onPreview]);
+  }, [interactionController]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -149,31 +145,42 @@ export function RimSculptHandles({
 
   const begin = (
     event: ThreeEvent<PointerEvent>,
-    dragMode: DragState["mode"],
+    dragMode: RimMode,
     resizeAxis?: ResizeAxis,
     resizeSign?: number,
     sculptPointId?: string,
   ) => {
     if (!active) return;
     event.stopPropagation();
+    const source: InteractionSource =
+      event.nativeEvent.pointerType === "touch" ? "touch" : "pointer";
+    const interactionId = `rim-${event.pointerId}`;
+    if (!interactionController.beginInteraction(source, interactionId)) return;
+    const target: RimInteractionTarget =
+      dragMode === "resize"
+        ? {
+            mode: "resize",
+            id: `resize-${resizeAxis}-${resizeSign}`,
+            resizeAxis: resizeAxis ?? "x",
+            resizeSign: resizeSign ?? 1,
+          }
+        : dragMode === "sculpt"
+          ? {
+              mode: "sculpt",
+              id: `sculpt-${sculptPointId}`,
+              sculptPointId: sculptPointId ?? "",
+            }
+          : dragMode === "tilt"
+            ? { mode: "tilt", id: "tilt" }
+            : { mode: "move", id: "move" };
     drag.current = {
       pointerId: event.pointerId,
-      mode: dragMode,
-      startClientX: event.nativeEvent.clientX,
-      startClientY: event.nativeEvent.clientY,
-      startOffset: structuredClone(design.rim.offset),
-      startTilt: structuredClone(design.rim.tilt),
-      startScale: structuredClone(design.rim.scale),
-      startSculptOffset: sculptPointId
-        ? structuredClone(
-            design.rim.sculptPoints.find((point) => point.id === sculptPointId)
-              ?.offset,
-          )
-        : undefined,
-      sculptPointId,
-      resizeAxis,
-      resizeSign,
-      pending: null,
+      source,
+      interactionId,
+      context: createRimDragContext(design, target, {
+        x: event.nativeEvent.clientX,
+        y: event.nativeEvent.clientY,
+      }),
     };
     setDraggedHandle(
       sculptPointId
@@ -182,10 +189,10 @@ export function RimSculptHandles({
           ? `resize-${resizeAxis}-${resizeSign}`
           : dragMode,
     );
-    const target = event.target as unknown as {
+    const eventTarget = event.target as unknown as {
       setPointerCapture?: (pointerId: number) => void;
     };
-    target.setPointerCapture?.(event.pointerId);
+    eventTarget.setPointerCapture?.(event.pointerId);
   };
 
   const update = (event: ThreeEvent<PointerEvent>) => {
@@ -194,100 +201,18 @@ export function RimSculptHandles({
     event.stopPropagation();
     const right = new Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
     const up = new Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
-    const designUnitsPerPixel = 100 / Math.max(1, camera.zoom);
-    const worldDelta = right
-      .multiplyScalar(
-        (event.nativeEvent.clientX - current.startClientX) *
-          designUnitsPerPixel,
-      )
-      .add(
-        up.multiplyScalar(
-          -(event.nativeEvent.clientY - current.startClientY) *
-            designUnitsPerPixel,
-        ),
-      );
-    let command: DesignCommand;
-    if (current.mode === "move") {
-      command = {
-        type: "SET_RIM_MOVE",
-        offset: {
-          x: current.startOffset.x + worldDelta.x,
-          y: current.startOffset.y + worldDelta.y,
-          z: current.startOffset.z + worldDelta.z,
-        },
-      };
-    } else if (current.mode === "tilt") {
-      const startNormal = rimNormal({
-        ...design,
-        rim: { ...design.rim, tilt: current.startTilt },
-      });
-      const requested = new Vector3(
-        startNormal.x * 38,
-        startNormal.y * 38,
-        startNormal.z * 38,
-      ).add(worldDelta);
-      requested.y = Math.max(14, requested.y);
-      command = {
-        type: "SET_RIM_TILT",
-        tilt: {
-          x: (Math.atan2(requested.x, requested.y) * 180) / Math.PI,
-          z: (Math.atan2(requested.z, requested.y) * 180) / Math.PI,
-        },
-      };
-    } else if (current.mode === "resize") {
-      const axis = current.resizeAxis ?? "x";
-      const axisVector = axis === "x" ? frame.xAxis : frame.zAxis;
-      const deltaAlongAxis =
-        (worldDelta.x * axisVector.x +
-          worldDelta.y * axisVector.y +
-          worldDelta.z * axisVector.z) *
-        (current.resizeSign ?? 1);
-      const point = axis === "x" ? cardinal[0] : cardinal[1];
-      const currentRadius = Math.max(
-        8,
-        Math.hypot(point.x - center.x, point.y - center.y, point.z - center.z),
-      );
-      const startingScale =
-        axis === "x" ? current.startScale.x : current.startScale.z;
-      const baseRadius = currentRadius / Math.max(0.4, startingScale);
-      const requestedScale = startingScale + deltaAlongAxis / baseRadius;
-      command = {
-        type: "SET_RIM_RESIZE",
+    const forward = new Vector3();
+    camera.getWorldDirection(forward);
+    interactionController.updateInteraction(
+      current.source,
+      current.interactionId,
+      updateRimDrag(
+        current.context,
+        { x: event.nativeEvent.clientX, y: event.nativeEvent.clientY },
+        { right, up, forward, zoom: camera.zoom },
         linked,
-        ...(linked || axis === "x" ? { scaleX: requestedScale } : {}),
-        ...(!linked && axis === "z" ? { scaleZ: requestedScale } : {}),
-      };
-    } else {
-      const startOffset = current.startSculptOffset ?? { x: 0, y: 0, z: 0 };
-      const viewDirection = new Vector3();
-      camera.getWorldDirection(viewDirection);
-      const topView = Math.abs(viewDirection.y) > 0.82;
-      command = {
-        type: "MOVE_RIM_SCULPT_POINT",
-        pointId: current.sculptPointId ?? "",
-        offset: {
-          x:
-            startOffset.x +
-            worldDelta.x * frame.xAxis.x +
-            worldDelta.y * frame.xAxis.y +
-            worldDelta.z * frame.xAxis.z,
-          y:
-            startOffset.y +
-            (topView
-              ? 0
-              : worldDelta.x * frame.tangent.x +
-                worldDelta.y * frame.tangent.y +
-                worldDelta.z * frame.tangent.z),
-          z:
-            startOffset.z +
-            worldDelta.x * frame.zAxis.x +
-            worldDelta.y * frame.zAxis.y +
-            worldDelta.z * frame.zAxis.z,
-        },
-      };
-    }
-    current.pending = command;
-    onPreview(command);
+      ),
+    );
   };
 
   const finish = (event: ThreeEvent<PointerEvent>) => {
@@ -296,8 +221,10 @@ export function RimSculptHandles({
     event.stopPropagation();
     drag.current = null;
     setDraggedHandle(null);
-    if (current.pending) onCommit(current.pending);
-    else onPreview(null);
+    interactionController.commitInteraction(
+      current.source,
+      current.interactionId,
+    );
   };
 
   const sharedEvents = {
@@ -332,10 +259,21 @@ export function RimSculptHandles({
           }}
           position={tuple(center)}
           renderOrder={22}
+          userData={{
+            gestureTarget: {
+              kind: "rim",
+              id: "move",
+              target: { mode: "move", id: "move" },
+            },
+          }}
         >
           <sphereGeometry
             args={[
-              draggedHandle === "move" || hoveredHandle === "move" ? 6.2 : 5.2,
+              draggedHandle === "move" ||
+              hoveredHandle === "move" ||
+              gestureHoveredHandle === "move"
+                ? 6.2
+                : 5.2,
               20,
               20,
             ]}
@@ -344,7 +282,7 @@ export function RimSculptHandles({
             color={
               draggedHandle === "move"
                 ? "#fff0a8"
-                : hoveredHandle === "move"
+                : hoveredHandle === "move" || gestureHoveredHandle === "move"
                   ? "#ffab78"
                   : "#e98050"
             }
@@ -371,10 +309,21 @@ export function RimSculptHandles({
             }}
             position={tuple(normalTip)}
             renderOrder={22}
+            userData={{
+              gestureTarget: {
+                kind: "rim",
+                id: "tilt",
+                target: { mode: "tilt", id: "tilt" },
+              },
+            }}
           >
             <octahedronGeometry
               args={[
-                draggedHandle === "tilt" || hoveredHandle === "tilt" ? 7 : 6,
+                draggedHandle === "tilt" ||
+                hoveredHandle === "tilt" ||
+                gestureHoveredHandle === "tilt"
+                  ? 7
+                  : 6,
                 0,
               ]}
             />
@@ -382,7 +331,7 @@ export function RimSculptHandles({
               color={
                 draggedHandle === "tilt"
                   ? "#fff0a8"
-                  : hoveredHandle === "tilt"
+                  : hoveredHandle === "tilt" || gestureHoveredHandle === "tilt"
                     ? "#ffad78"
                     : "#ff6f3c"
               }
@@ -408,16 +357,34 @@ export function RimSculptHandles({
                   }}
                   position={[point.x, point.y, point.z]}
                   renderOrder={22}
+                  userData={{
+                    gestureTarget: {
+                      kind: "rim",
+                      id: handleId,
+                      target: {
+                        mode: "resize",
+                        id: handleId,
+                        resizeAxis: axis,
+                        resizeSign: sign,
+                      },
+                    },
+                  }}
                 >
                   <boxGeometry
                     args={[
-                      draggedHandle === handleId || hoveredHandle === handleId
+                      draggedHandle === handleId ||
+                      hoveredHandle === handleId ||
+                      gestureHoveredHandle === handleId
                         ? 9.5
                         : 8,
-                      draggedHandle === handleId || hoveredHandle === handleId
+                      draggedHandle === handleId ||
+                      hoveredHandle === handleId ||
+                      gestureHoveredHandle === handleId
                         ? 9.5
                         : 8,
-                      draggedHandle === handleId || hoveredHandle === handleId
+                      draggedHandle === handleId ||
+                      hoveredHandle === handleId ||
+                      gestureHoveredHandle === handleId
                         ? 9.5
                         : 8,
                     ]}
@@ -426,7 +393,8 @@ export function RimSculptHandles({
                     color={
                       draggedHandle === handleId
                         ? "#fff0a8"
-                        : hoveredHandle === handleId
+                        : hoveredHandle === handleId ||
+                            gestureHoveredHandle === handleId
                           ? "#8ac9d6"
                           : "#4f98aa"
                     }
@@ -493,12 +461,31 @@ export function RimSculptHandles({
                   }}
                   position={[position.x, position.y, position.z]}
                   renderOrder={22}
+                  userData={{
+                    gestureTarget: control
+                      ? {
+                          kind: "rim",
+                          id: handleId,
+                          target: {
+                            mode: "sculpt",
+                            id: handleId,
+                            sculptPointId: control.id,
+                          },
+                        }
+                      : {
+                          kind: "rim-candidate",
+                          id: handleId,
+                          angle,
+                          sectorIndex: index,
+                        },
+                  }}
                 >
                   <sphereGeometry
                     args={[
                       draggedHandle === handleId
                         ? 6
-                        : hoveredHandle === handleId
+                        : hoveredHandle === handleId ||
+                            gestureHoveredHandle === handleId
                           ? 5.2
                           : isSelected
                             ? 5.2
@@ -513,7 +500,8 @@ export function RimSculptHandles({
                     color={
                       draggedHandle === handleId
                         ? "#ffffff"
-                        : hoveredHandle === handleId
+                        : hoveredHandle === handleId ||
+                            gestureHoveredHandle === handleId
                           ? "#ffbd87"
                           : isSelected
                             ? "#fff0a8"

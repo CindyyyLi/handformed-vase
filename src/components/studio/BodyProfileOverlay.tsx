@@ -1,14 +1,22 @@
 "use client";
 
-import { sampleAngularBodyProfileScale } from "@/domain/angular-profile";
-import {
-  createAvailablePointId,
-  sampleBodyProfileScale,
-} from "@/domain/parametric-curves";
+import { createAvailablePointId } from "@/domain/parametric-curves";
 import type { BodyProfileSide, VaseDesign } from "@/domain/vase-design";
 import type { DesignCommand } from "@/editor/commands";
-import { getViewSilhouetteSample } from "@/geometry/vase-mesh";
+import type {
+  InteractionController,
+  InteractionSource,
+} from "@/input/interaction-controller";
 import {
+  createProfileDragContext,
+  profileAtVisibleSide,
+  profileCursorValue,
+  profileSilhouettePoint,
+  updateProfileDrag,
+  type ProfileDragContext,
+} from "@/input/modeling-interactions";
+import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -19,63 +27,12 @@ import {
 const WIDTH = 1000;
 const HEIGHT = 600;
 const CENTER_X = WIDTH / 2;
-const TOP = 52;
-const BOTTOM = 548;
-const SCALE_FACTOR = 2.45;
-
-function screenY(normalizedHeight: number): number {
-  return BOTTOM - normalizedHeight * (BOTTOM - TOP);
-}
 
 function commandSide(
   design: VaseDesign,
   side: "left" | "right",
 ): BodyProfileSide {
   return design.profileSymmetry === "independent" ? side : "shared";
-}
-
-function profileAtVisibleSide(
-  design: VaseDesign,
-  cameraAzimuth: number,
-  side: "left" | "right",
-) {
-  if (design.profileSymmetry !== "independent") return design.bodyProfile;
-  const reference = design.angularBodyProfiles[0].profile;
-  return reference.map((point) => {
-    const silhouette = getViewSilhouetteSample(
-      design,
-      point.normalizedHeight,
-      cameraAzimuth,
-      side,
-    );
-    return {
-      ...point,
-      scale: sampleAngularBodyProfileScale(
-        design.angularBodyProfiles,
-        point.normalizedHeight,
-        silhouette.angle,
-      ),
-    };
-  });
-}
-
-function silhouettePoint(
-  design: VaseDesign,
-  cameraAzimuth: number,
-  side: "left" | "right",
-  normalizedHeight: number,
-) {
-  const sample = getViewSilhouetteSample(
-    design,
-    normalizedHeight,
-    cameraAzimuth,
-    side,
-  );
-  return {
-    angle: sample.angle,
-    x: CENTER_X + sample.screenDistance * SCALE_FACTOR,
-    y: screenY(normalizedHeight),
-  };
 }
 
 export function BodyProfileOverlay({
@@ -85,8 +42,8 @@ export function BodyProfileOverlay({
   cameraAzimuth,
   onSelectPoint,
   onSelectSide,
-  onPreview,
   onCommit,
+  interactionController,
 }: {
   design: VaseDesign;
   selectedPointId: string | null;
@@ -94,12 +51,13 @@ export function BodyProfileOverlay({
   cameraAzimuth: number;
   onSelectPoint: (pointId: string | null) => void;
   onSelectSide: (side: BodyProfileSide) => void;
-  onPreview: (command: DesignCommand | null) => void;
   onCommit: (command: DesignCommand) => void;
+  interactionController: InteractionController;
 }) {
   const draggingId = useRef<string | null>(null);
-  const dragDirection = useRef<number | null>(null);
-  const pendingCommand = useRef<DesignCommand | null>(null);
+  const dragContext = useRef<ProfileDragContext | null>(null);
+  const interactionId = useRef<string | null>(null);
+  const interactionSource = useRef<InteractionSource>("pointer");
   const [hoverHeight, setHoverHeight] = useState<number | null>(null);
   const activeSide = profileSide === "left" ? "left" : "right";
   const activeProfile = useMemo(
@@ -122,7 +80,7 @@ export function BodyProfileOverlay({
         );
         if (!selected) return;
         event.preventDefault();
-        const direction = silhouettePoint(
+        const direction = profileSilhouettePoint(
           design,
           cameraAzimuth,
           activeSide,
@@ -150,7 +108,7 @@ export function BodyProfileOverlay({
   const paths = useMemo(() => {
     const makePath = (side: "left" | "right") =>
       Array.from({ length: 129 }, (_, index) =>
-        silhouettePoint(design, cameraAzimuth, side, index / 128),
+        profileSilhouettePoint(design, cameraAzimuth, side, index / 128),
       )
         .map(
           (point, index) =>
@@ -160,46 +118,14 @@ export function BodyProfileOverlay({
     return { left: makePath("left"), right: makePath("right") };
   }, [cameraAzimuth, design]);
 
-  const requestedValue = (
-    clientX: number,
-    clientY: number,
-    bounds: DOMRect,
-  ) => {
-    const x = ((clientX - bounds.left) / bounds.width) * WIDTH;
-    const y = ((clientY - bounds.top) / bounds.height) * HEIGHT;
-    const normalizedHeight = Math.min(
-      1,
-      Math.max(0, (BOTTOM - y) / (BOTTOM - TOP)),
-    );
-    const silhouette = silhouettePoint(
+  const requestedValue = (clientX: number, clientY: number, bounds: DOMRect) =>
+    profileCursorValue(
       design,
       cameraAzimuth,
       activeSide,
-      normalizedHeight,
+      { x: clientX, y: clientY },
+      bounds,
     );
-    const direction = dragDirection.current ?? silhouette.angle;
-    const currentScale =
-      design.profileSymmetry === "independent"
-        ? sampleAngularBodyProfileScale(
-            design.angularBodyProfiles,
-            normalizedHeight,
-            direction,
-          )
-        : sampleBodyProfileScale(design.bodyProfile, normalizedHeight);
-    const sideSign = activeSide === "left" ? -1 : 1;
-    return {
-      direction,
-      normalizedHeight,
-      scale: Math.min(
-        125,
-        Math.max(
-          8,
-          currentScale + ((x - silhouette.x) / SCALE_FACTOR) * sideSign,
-        ),
-      ),
-      silhouette,
-    };
-  };
 
   const addAt = (event: ReactPointerEvent<SVGPathElement>) => {
     if (draggingId.current) return;
@@ -228,24 +154,25 @@ export function BodyProfileOverlay({
   };
 
   const handlePointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if (draggingId.current) {
+      if (interactionId.current && dragContext.current) {
+        interactionController.updateInteraction(
+          interactionSource.current,
+          interactionId.current,
+          updateProfileDrag(
+            dragContext.current,
+            { x: event.clientX, y: event.clientY },
+            cameraAzimuth,
+          ),
+        );
+      }
+      return;
+    }
     const requested = requestedValue(
       event.clientX,
       event.clientY,
       event.currentTarget.getBoundingClientRect(),
     );
-    if (draggingId.current) {
-      const command: DesignCommand = {
-        type: "MOVE_BODY_PROFILE_POINT",
-        pointId: draggingId.current,
-        normalizedHeight: requested.normalizedHeight,
-        scale: requested.scale,
-        side: commandSide(design, activeSide),
-        directionAngle: requested.direction,
-      };
-      pendingCommand.current = command;
-      onPreview(command);
-      return;
-    }
     setHoverHeight(
       Math.abs(
         ((event.clientX - event.currentTarget.getBoundingClientRect().left) /
@@ -259,17 +186,35 @@ export function BodyProfileOverlay({
   };
 
   const finishDrag = () => {
-    if (pendingCommand.current) onCommit(pendingCommand.current);
+    if (interactionId.current) {
+      interactionController.commitInteraction(
+        interactionSource.current,
+        interactionId.current,
+      );
+    }
     draggingId.current = null;
-    dragDirection.current = null;
-    pendingCommand.current = null;
-    onPreview(null);
+    dragContext.current = null;
+    interactionId.current = null;
   };
+
+  const cancelDrag = useCallback(() => {
+    if (interactionId.current) {
+      interactionController.cancelInteraction(
+        interactionSource.current,
+        interactionId.current,
+      );
+    }
+    draggingId.current = null;
+    dragContext.current = null;
+    interactionId.current = null;
+  }, [interactionController]);
+
+  useEffect(() => cancelDrag, [cancelDrag]);
 
   const hoverPoint =
     hoverHeight === null
       ? null
-      : silhouettePoint(design, cameraAzimuth, activeSide, hoverHeight);
+      : profileSilhouettePoint(design, cameraAzimuth, activeSide, hoverHeight);
 
   return (
     <svg
@@ -280,6 +225,7 @@ export function BodyProfileOverlay({
         if (!draggingId.current) setHoverHeight(null);
       }}
       onPointerMove={handlePointerMove}
+      onPointerCancel={cancelDrag}
       onPointerUp={finishDrag}
       viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
     >
@@ -324,7 +270,7 @@ export function BodyProfileOverlay({
         </g>
       ) : null}
       {activeProfile.map((point, index) => {
-        const screen = silhouettePoint(
+        const screen = profileSilhouettePoint(
           design,
           cameraAzimuth,
           activeSide,
@@ -339,9 +285,35 @@ export function BodyProfileOverlay({
             onPointerDown={(event) => {
               event.preventDefault();
               event.stopPropagation();
+              const svg = event.currentTarget.ownerSVGElement;
+              if (!svg) return;
+              const source: InteractionSource =
+                event.pointerType === "touch" ? "touch" : "pointer";
+              const nextInteractionId = `profile-${event.pointerId}`;
+              if (
+                !interactionController.beginInteraction(
+                  source,
+                  nextInteractionId,
+                )
+              ) {
+                return;
+              }
               onSelectPoint(point.id);
               draggingId.current = point.id;
-              dragDirection.current = screen.angle;
+              dragContext.current = createProfileDragContext(
+                design,
+                {
+                  pointId: point.id,
+                  side: activeSide,
+                  direction: screen.angle,
+                  clientX: event.clientX,
+                  clientY: event.clientY,
+                  distance: 0,
+                },
+                svg.getBoundingClientRect(),
+              );
+              interactionSource.current = source;
+              interactionId.current = nextInteractionId;
               event.currentTarget.setPointerCapture(event.pointerId);
             }}
             role="button"

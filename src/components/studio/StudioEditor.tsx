@@ -3,6 +3,8 @@
 import { meshToAsciiStl } from "@/export/stl";
 import { generateVaseMesh } from "@/geometry/vase-mesh";
 import { createEditorInputAdapter } from "@/input/editor-input";
+import { createInteractionController } from "@/input/interaction-controller";
+import { ViewportInteractionBridge } from "@/input/viewport-bridge";
 import { useEditorStore } from "@/store/editor-store";
 import {
   applyDesignCommand,
@@ -17,10 +19,12 @@ import { RingEditor, type DetailResponse, type DetailSize } from "./RingEditor";
 import { RangeControl } from "./ControlPrimitives";
 import { StepPanel, type RimMode, type ShapeTool } from "./StepPanel";
 import { STUDIO_STEPS, StudioHeader, type StudioStep } from "./StudioHeader";
+import { GestureMode } from "./GestureMode";
 import {
   VaseViewport,
   BODY_PROFILE_MAX_CAMERA_ELEVATION,
   type CameraView,
+  type GestureOrbitRequest,
   type SurfaceRegion,
   type ViewPreset,
 } from "./VaseViewport";
@@ -105,6 +109,16 @@ export function StudioEditor() {
   const [selectedRimPointId, setSelectedRimPointId] = useState<string | null>(
     null,
   );
+  const [gestureHoveredHandle, setGestureHoveredHandle] = useState<
+    string | null
+  >(null);
+  const [gestureOrbitActive, setGestureOrbitActive] = useState(false);
+  const [gestureOrbitRequest, setGestureOrbitRequest] =
+    useState<GestureOrbitRequest>({
+      deltaAzimuth: 0,
+      deltaElevation: 0,
+      nonce: 0,
+    });
 
   useEffect(() => {
     loadLocally();
@@ -134,12 +148,38 @@ export function StudioEditor() {
     [design, previewCommand],
   );
 
+  const interactionController = useMemo(
+    () =>
+      createInteractionController({
+        preview: setPreviewCommand,
+        commit: (command) => {
+          setPreviewCommand(null);
+          adapter.emit(command);
+        },
+      }),
+    [adapter],
+  );
+  const viewportBridge = useMemo(() => new ViewportInteractionBridge(), []);
+
   const commitCommand = useCallback(
     (command: EditorCommand) => {
+      interactionController.cancelInteraction();
       setPreviewCommand(null);
       adapter.emit(command);
     },
-    [adapter],
+    [adapter, interactionController],
+  );
+
+  const createLocalDetailCommand = useCallback(
+    (region: SurfaceRegion, radialDelta: number): DesignCommand => ({
+      type: "APPLY_LOCAL_OFFSET",
+      ...region,
+      radialDelta,
+      verticalFalloff: falloff,
+      angularFalloff,
+      response: detailResponse,
+    }),
+    [angularFalloff, detailResponse, falloff],
   );
 
   const handleSave = () => {
@@ -163,6 +203,7 @@ export function StudioEditor() {
   };
 
   const handleReset = () => {
+    interactionController.cancelInteraction();
     adapter.emit({ type: "RESET_DESIGN" });
     setActiveStep("base");
     setShapeTool("profile");
@@ -227,11 +268,12 @@ export function StudioEditor() {
       if (orbitSourceRef.current === null) {
         editingToolBeforeOrbit.current = effectiveShapeTool;
       }
+      interactionController.cancelInteraction();
       setPreviewCommand(null);
       orbitSourceRef.current = source;
       setOrbitSource(source);
     },
-    [effectiveShapeTool],
+    [effectiveShapeTool, interactionController],
   );
 
   const resumeEditing = useCallback(() => {
@@ -306,9 +348,40 @@ export function StudioEditor() {
         onRedo={() => adapter.emit({ type: "REDO" })}
         onReset={handleReset}
         onSave={handleSave}
-        onStepChange={setActiveStep}
+        onStepChange={(step) => {
+          interactionController.cancelInteraction();
+          setActiveStep(step);
+        }}
         onUndo={() => adapter.emit({ type: "UNDO" })}
         saved={saved}
+        gestureControl={
+          <GestureMode
+            activeStep={activeStep}
+            createLocalDetailCommand={createLocalDetailCommand}
+            design={design}
+            interactionController={interactionController}
+            linkRimProportions={effectiveLinkRimProportions}
+            onGestureHover={setGestureHoveredHandle}
+            onGestureOrbit={(deltaAzimuth, deltaElevation) =>
+              setGestureOrbitRequest((current) => ({
+                deltaAzimuth,
+                deltaElevation,
+                nonce: current.nonce + 1,
+              }))
+            }
+            onGestureOrbitActive={setGestureOrbitActive}
+            onSelectProfilePoint={setSelectedProfilePointId}
+            onSelectProfileSide={setProfileSide}
+            onSelectRegion={handleSelectRegion}
+            onSelectRimPoint={setSelectedRimPointId}
+            orbitModeActive={orbitModeActive}
+            profileAzimuth={profileAzimuth}
+            profileSide={profileSide}
+            rimMode={effectiveRimMode}
+            shapeTool={effectiveShapeTool}
+            viewportBridge={viewportBridge}
+          />
+        }
       />
       <div className="studio-workspace">
         <StepPanel
@@ -320,14 +393,24 @@ export function StudioEditor() {
           onSave={handleSave}
           onShapeToolChange={(tool) => {
             if (orbitSourceRef.current !== null) return;
+            interactionController.cancelInteraction();
             editingToolBeforeOrbit.current = tool;
             setShapeTool(tool);
           }}
           rimMode={effectiveRimMode}
-          onRimModeChange={setRimMode}
+          onRimModeChange={(mode) => {
+            interactionController.cancelInteraction();
+            setRimMode(mode);
+          }}
           linkRimProportions={effectiveLinkRimProportions}
-          onLinkRimProportionsChange={setLinkRimProportions}
-          onProfileSideChange={setProfileSide}
+          onLinkRimProportionsChange={(linked) => {
+            interactionController.cancelInteraction();
+            setLinkRimProportions(linked);
+          }}
+          onProfileSideChange={(side) => {
+            interactionController.cancelInteraction();
+            setProfileSide(side);
+          }}
           profileAzimuth={profileAzimuth}
           profileSide={profileSide}
           shapeTool={effectiveShapeTool}
@@ -339,7 +422,7 @@ export function StudioEditor() {
             design={previewDesign}
             localEditing={localEditing}
             autoRotate={autoRotate}
-            orbitActive={cameraControlsActive}
+            orbitActive={cameraControlsActive && !gestureOrbitActive}
             orbitButtonActive={manualOrbitActive}
             orbitModeActive={orbitModeActive}
             canResumeEditing={activeStep !== "review"}
@@ -356,20 +439,13 @@ export function StudioEditor() {
               else resumeEditing();
             }}
             onView={requestView}
-            onApplyPoint={(region, radialDelta) =>
-              adapter.emit({
-                type: "APPLY_LOCAL_OFFSET",
-                ...region,
-                radialDelta,
-                verticalFalloff: falloff,
-                angularFalloff,
-                response: detailResponse,
-              })
-            }
+            createLocalDetailCommand={createLocalDetailCommand}
+            gestureHoveredHandle={gestureHoveredHandle}
+            gestureOrbitRequest={gestureOrbitRequest}
+            interactionController={interactionController}
             onSelectRegion={handleSelectRegion}
             onSelectRing={selectRing}
             onCommit={commitCommand}
-            onPreview={setPreviewCommand}
             rimMode={effectiveRimMode}
             linkRimProportions={effectiveLinkRimProportions}
             selectedRimPointId={effectiveSelectedRimPointId}
@@ -384,6 +460,7 @@ export function StudioEditor() {
             selectedSector={selectedSector}
             shapeTool={viewportTool}
             viewRequest={viewRequest}
+            viewportBridge={viewportBridge}
           />
           <div className="studio-bottom">
             {activeStep === "shape" && effectiveShapeTool === "profile" ? (

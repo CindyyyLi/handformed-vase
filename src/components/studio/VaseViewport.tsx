@@ -7,6 +7,18 @@ import {
 } from "@/domain/vase-design";
 import { generateVaseMesh, getCrossSectionPoints } from "@/geometry/vase-mesh";
 import type { DesignCommand } from "@/editor/commands";
+import type {
+  InteractionController,
+  InteractionSource,
+} from "@/input/interaction-controller";
+import { localDetailRadialDelta } from "@/input/modeling-interactions";
+import {
+  ViewportInteractionBridge,
+  type SurfaceRegion,
+  type ViewportGestureTarget,
+  type ViewportProbeResult,
+} from "@/input/viewport-bridge";
+import { GESTURE_CONFIG } from "@/gesture/config";
 import { finishStops, MATERIAL_PRESETS } from "@/render/material-presets";
 import { ContactShadows, Grid, Line, OrbitControls } from "@react-three/drei";
 import { Canvas, type ThreeEvent, useThree } from "@react-three/fiber";
@@ -16,17 +28,17 @@ import {
   Color,
   Float32BufferAttribute,
   Mesh,
+  Raycaster,
   SRGBColorSpace,
+  Vector2,
+  Vector3,
 } from "three";
 import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
 import type { RimMode, ShapeTool } from "./StepPanel";
 import { BodyProfileOverlay } from "./BodyProfileOverlay";
 import { RimSculptHandles } from "./RimSculptHandles";
 
-export interface SurfaceRegion {
-  ringIndex: number;
-  sectorIndex: number;
-}
+export type { SurfaceRegion } from "@/input/viewport-bridge";
 
 export type ViewPreset = "front" | "side" | "top" | "reset";
 
@@ -46,6 +58,8 @@ interface ViewRequest {
 interface DragState extends SurfaceRegion {
   startClientX: number;
   outwardSign: number;
+  interactionId: string;
+  source: InteractionSource;
 }
 
 function nearestRegion(
@@ -98,7 +112,9 @@ function VaseModel({
   localEditing,
   onSelectRing,
   onSelectRegion,
-  onApplyPoint,
+  createLocalDetailCommand,
+  onLocalDetailLimit,
+  interactionController,
 }: {
   design: VaseDesign;
   selectedRing: number;
@@ -108,7 +124,12 @@ function VaseModel({
   localEditing: boolean;
   onSelectRing: (ringIndex: number) => void;
   onSelectRegion: (region: SurfaceRegion) => void;
-  onApplyPoint: (region: SurfaceRegion, radialDelta: number) => void;
+  createLocalDetailCommand: (
+    region: SurfaceRegion,
+    radialDelta: number,
+  ) => DesignCommand;
+  onLocalDetailLimit: () => void;
+  interactionController: InteractionController;
 }) {
   const meshData = useMemo(
     () => generateVaseMesh(design, { quality: "preview" }),
@@ -172,6 +193,23 @@ function VaseModel({
   const handlePointerMove = (event: ThreeEvent<PointerEvent>) => {
     if (!localEditing || orbitActive) return;
     event.stopPropagation();
+    if (dragState.current) {
+      const drag = dragState.current;
+      const radialDelta = localDetailRadialDelta(
+        drag.startClientX,
+        event.nativeEvent.clientX,
+        drag.outwardSign,
+      );
+      interactionController.updateInteraction(
+        drag.source,
+        drag.interactionId,
+        Math.abs(radialDelta) >= 0.25
+          ? createLocalDetailCommand(drag, radialDelta)
+          : null,
+      );
+      if (Math.abs(radialDelta) >= 5.5) onLocalDetailLimit();
+      return;
+    }
     const region = regionFromEvent(event);
     onSelectRegion(region);
   };
@@ -183,11 +221,17 @@ function VaseModel({
     onSelectRegion(region);
     const element = event.nativeEvent.target as HTMLElement;
     const bounds = element.getBoundingClientRect();
+    const source: InteractionSource =
+      event.nativeEvent.pointerType === "touch" ? "touch" : "pointer";
+    const interactionId = `local-detail-${event.pointerId}`;
+    if (!interactionController.beginInteraction(source, interactionId)) return;
     dragState.current = {
       ...region,
       startClientX: event.nativeEvent.clientX,
       outwardSign:
         event.nativeEvent.clientX >= bounds.left + bounds.width / 2 ? 1 : -1,
+      interactionId,
+      source,
     };
     const target = event.target as unknown as {
       setPointerCapture?: (pointerId: number) => void;
@@ -200,17 +244,17 @@ function VaseModel({
     event.stopPropagation();
     const drag = dragState.current;
     dragState.current = null;
-    const radialDelta = Math.max(
-      -6,
-      Math.min(
-        6,
-        (event.nativeEvent.clientX - drag.startClientX) *
-          drag.outwardSign *
-          0.12,
-      ),
-    );
-    if (Math.abs(radialDelta) >= 0.25) onApplyPoint(drag, radialDelta);
+    interactionController.commitInteraction(drag.source, drag.interactionId);
   };
+
+  const handlePointerCancel = useCallback(() => {
+    const drag = dragState.current;
+    if (!drag) return;
+    dragState.current = null;
+    interactionController.cancelInteraction(drag.source, drag.interactionId);
+  }, [interactionController]);
+
+  useEffect(() => handlePointerCancel, [handlePointerCancel]);
 
   return (
     <group position={[0, -design.height * 0.005, 0]} scale={0.01}>
@@ -221,8 +265,10 @@ function VaseModel({
         onClick={handleClick}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
+        onPointerCancel={handlePointerCancel}
         onPointerUp={handlePointerUp}
         receiveShadow
+        userData={{ gestureSurface: true }}
       >
         <meshPhysicalMaterial
           attenuationColor={FILAMENT_COLORS[design.color]}
@@ -276,11 +322,13 @@ function CameraRig({
   orbitActive,
   autoRotate,
   viewRequest,
+  gestureOrbitRequest,
   onCameraViewChange,
 }: {
   orbitActive: boolean;
   autoRotate: boolean;
   viewRequest: ViewRequest;
+  gestureOrbitRequest: GestureOrbitRequest;
   onCameraViewChange: (view: CameraView) => void;
 }) {
   const controls = useRef<OrbitControlsImpl | null>(null);
@@ -309,6 +357,31 @@ function CameraRig({
     reportView();
   }, [camera, reportView, viewRequest]);
 
+  useEffect(() => {
+    if (gestureOrbitRequest.nonce === 0) return;
+    const radius = camera.position.length();
+    const horizontal = Math.hypot(camera.position.x, camera.position.z);
+    const azimuth =
+      Math.atan2(camera.position.z, camera.position.x) +
+      gestureOrbitRequest.deltaAzimuth;
+    const elevation = Math.min(
+      Math.PI / 2 - 0.04,
+      Math.max(
+        -Math.PI / 2 + 0.04,
+        Math.atan2(camera.position.y, horizontal) +
+          gestureOrbitRequest.deltaElevation,
+      ),
+    );
+    const nextHorizontal = radius * Math.cos(elevation);
+    camera.position.set(
+      nextHorizontal * Math.cos(azimuth),
+      radius * Math.sin(elevation),
+      nextHorizontal * Math.sin(azimuth),
+    );
+    controls.current?.update();
+    reportView();
+  }, [camera, gestureOrbitRequest, reportView]);
+
   return (
     <OrbitControls
       autoRotate={autoRotate}
@@ -328,6 +401,97 @@ function CameraRig({
       target={[0, 0, 0]}
     />
   );
+}
+
+export interface GestureOrbitRequest {
+  deltaAzimuth: number;
+  deltaElevation: number;
+  nonce: number;
+}
+
+function GestureViewportResolver({
+  design,
+  bridge,
+  allowSurface,
+}: {
+  design: VaseDesign;
+  bridge: ViewportInteractionBridge;
+  allowSurface: boolean;
+}) {
+  const { camera, gl, scene } = useThree();
+
+  useEffect(
+    () =>
+      bridge.register(
+        (clientX, clientY) => {
+          const bounds = gl.domElement.getBoundingClientRect();
+          const pointer = new Vector2(
+            ((clientX - bounds.left) / bounds.width) * 2 - 1,
+            -((clientY - bounds.top) / bounds.height) * 2 + 1,
+          );
+          let nearest: ViewportProbeResult | null = null;
+          scene.traverse((object) => {
+            const target = object.userData.gestureTarget as
+              ViewportGestureTarget | undefined;
+            if (!target) return;
+            const projected = object
+              .getWorldPosition(new Vector3())
+              .project(camera);
+            if (projected.z < -1 || projected.z > 1) return;
+            const snapClientX =
+              bounds.left + ((projected.x + 1) / 2) * bounds.width;
+            const snapClientY =
+              bounds.top + ((1 - projected.y) / 2) * bounds.height;
+            const distance = Math.hypot(
+              clientX - snapClientX,
+              clientY - snapClientY,
+            );
+            if (
+              distance <= GESTURE_CONFIG.cursorSnapRadiusPx &&
+              (!nearest || distance < nearest.distance)
+            ) {
+              nearest = {
+                target,
+                snapClientX,
+                snapClientY,
+                distance,
+              };
+            }
+          });
+          if (nearest) return nearest;
+          if (!allowSurface) return null;
+          const raycaster = new Raycaster();
+          raycaster.setFromCamera(pointer, camera);
+          const intersection = raycaster
+            .intersectObjects(scene.children, true)
+            .find((entry) => entry.object.userData.gestureSurface === true);
+          if (!intersection) return null;
+          const localPoint = (intersection.object as Mesh).worldToLocal(
+            intersection.point.clone(),
+          );
+          const region = nearestRegion(design, localPoint);
+          return {
+            target: {
+              kind: "surface",
+              id: `surface-${region.ringIndex}-${region.sectorIndex}`,
+              region,
+            },
+            snapClientX: clientX,
+            snapClientY: clientY,
+            distance: 0,
+          };
+        },
+        () => {
+          const right = new Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+          const up = new Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+          const forward = new Vector3();
+          camera.getWorldDirection(forward);
+          return { right, up, forward, zoom: camera.zoom };
+        },
+      ),
+    [allowSurface, bridge, camera, design, gl.domElement, scene],
+  );
+  return null;
 }
 
 function ViewToolbar({
@@ -403,13 +567,16 @@ export function VaseViewport({
   onView,
   onSelectRing,
   onSelectRegion,
-  onApplyPoint,
+  createLocalDetailCommand,
   selectedProfilePointId,
   onSelectProfilePoint,
   profileSide,
   onSelectProfileSide,
-  onPreview,
   onCommit,
+  interactionController,
+  viewportBridge,
+  gestureHoveredHandle,
+  gestureOrbitRequest,
 }: {
   design: VaseDesign;
   selectedRing: number;
@@ -438,15 +605,21 @@ export function VaseViewport({
   onView: (preset: ViewPreset) => void;
   onSelectRing: (ringIndex: number) => void;
   onSelectRegion: (region: SurfaceRegion) => void;
-  onApplyPoint: (region: SurfaceRegion, radialDelta: number) => void;
+  createLocalDetailCommand: (
+    region: SurfaceRegion,
+    radialDelta: number,
+  ) => DesignCommand;
   selectedProfilePointId: string | null;
   onSelectProfilePoint: (pointId: string | null) => void;
   profileSide: import("@/domain/vase-design").BodyProfileSide;
   onSelectProfileSide: (
     side: import("@/domain/vase-design").BodyProfileSide,
   ) => void;
-  onPreview: (command: DesignCommand | null) => void;
   onCommit: (command: DesignCommand) => void;
+  interactionController: InteractionController;
+  viewportBridge: ViewportInteractionBridge;
+  gestureHoveredHandle: string | null;
+  gestureOrbitRequest: GestureOrbitRequest;
 }) {
   const floor = -design.height * 0.005;
   const [safeLimitVisible, setSafeLimitVisible] = useState(false);
@@ -521,14 +694,13 @@ export function VaseViewport({
         <pointLight color="#d8cfff" intensity={0.75} position={[0, 3, 4]} />
         <VaseModel
           design={design}
+          createLocalDetailCommand={createLocalDetailCommand}
+          interactionController={interactionController}
           localEditing={localEditing}
           orbitActive={orbitActive}
-          onApplyPoint={(region, radialDelta) => {
-            onApplyPoint(region, radialDelta);
-            if (Math.abs(radialDelta) >= 5.5) {
-              setSafeLimitVisible(true);
-              window.setTimeout(() => setSafeLimitVisible(false), 1400);
-            }
+          onLocalDetailLimit={() => {
+            setSafeLimitVisible(true);
+            window.setTimeout(() => setSafeLimitVisible(false), 1400);
           }}
           onSelectRegion={onSelectRegion}
           onSelectRing={onSelectRing}
@@ -539,12 +711,18 @@ export function VaseViewport({
         <RimSculptHandles
           active={geometryEditingActive && shapeTool === "rim"}
           design={design}
+          gestureHoveredHandle={gestureHoveredHandle}
+          interactionController={interactionController}
           linked={linkRimProportions}
           mode={rimMode}
           selectedPointId={selectedRimPointId}
           onSelectPoint={onSelectRimPoint}
           onCommit={onCommit}
-          onPreview={onPreview}
+        />
+        <GestureViewportResolver
+          allowSurface={localEditing}
+          bridge={viewportBridge}
+          design={design}
         />
         <ContactShadows
           blur={2.8}
@@ -568,6 +746,7 @@ export function VaseViewport({
         />
         <CameraRig
           autoRotate={autoRotate || reviewMode}
+          gestureOrbitRequest={gestureOrbitRequest}
           onCameraViewChange={onCameraViewChange}
           orbitActive={orbitActive || reviewMode}
           viewRequest={viewRequest}
@@ -580,7 +759,7 @@ export function VaseViewport({
           cameraAzimuth={profileAzimuth}
           design={design}
           onCommit={onCommit}
-          onPreview={onPreview}
+          interactionController={interactionController}
           onSelectPoint={onSelectProfilePoint}
           onSelectSide={onSelectProfileSide}
           profileSide={profileSide}

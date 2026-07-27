@@ -1,4 +1,5 @@
 import Link from "next/link";
+import type { ReactNode } from "react";
 
 export const STUDIO_STEPS = [
   "base",
@@ -21,6 +22,7 @@ interface StudioHeaderProps {
   onRedo: () => void;
   onReset: () => void;
   onSave: () => void;
+  gestureControl?: ReactNode;
 }
 
 export function StudioHeader({
@@ -33,6 +35,7 @@ export function StudioHeader({
   onRedo,
   onReset,
   onSave,
+  gestureControl,
 }: StudioHeaderProps) {
   const activeIndex = STUDIO_STEPS.indexOf(activeStep);
   return (
@@ -65,6 +68,7 @@ export function StudioHeader({
         ))}
       </nav>
       <div className="studio-actions">
+        {gestureControl}
         <button
           className="studio-icon-button"
           disabled={!canUndo}

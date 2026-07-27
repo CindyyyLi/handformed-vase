@@ -18,6 +18,126 @@ async function savedDesign(page: import("@playwright/test").Page) {
   });
 }
 
+test("Gesture Mode explains privacy before permission and preserves pointer fallback", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("gesture-mode-toggle").click();
+  const privacy = page.getByRole("dialog", {
+    name: "Shape with hand gestures",
+  });
+  await expect(privacy).toContainText(
+    "Camera frames are processed locally in this browser",
+  );
+  await expect(privacy).toContainText("not recorded, uploaded, or saved");
+  await expect(page.getByTestId("gesture-preview")).toHaveCount(0);
+  await privacy.getByRole("button", { name: "Not now" }).click();
+
+  await page.evaluate(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      throw new DOMException("Permission denied for test", "NotAllowedError");
+    };
+  });
+  await page.getByTestId("gesture-mode-toggle").click();
+  await page
+    .getByRole("dialog", { name: "Shape with hand gestures" })
+    .getByRole("button", { name: "Continue to camera" })
+    .click();
+  await expect(page.getByTestId("gesture-preview")).toContainText(
+    "Camera Error",
+  );
+  await expect(page.getByTestId("gesture-preview")).toContainText(
+    "Pointer and touch editing are still available",
+  );
+
+  await page.getByTestId("mode-freeform").click();
+  await page.getByTestId("next-step").click();
+  await page.getByTestId("body-profile-scale").fill("66");
+  expect((await savedDesign(page)).bodyProfile[1].scale).toBe(66);
+  await page.getByTestId("gesture-mode-toggle").click();
+  await expect(page.getByTestId("gesture-preview")).toHaveCount(0);
+});
+
+test("development landmark replay drives explicit Open Palm Orbit without history", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("next-step").click();
+  const before = await savedDesign(page);
+  await page.getByTestId("view-orbit").click();
+  const beforeAzimuth = await page
+    .getByTestId("vase-viewport")
+    .getAttribute("data-camera-azimuth");
+
+  await page.getByTestId("gesture-mode-toggle").click();
+  await page
+    .getByRole("dialog", { name: "Shape with hand gestures" })
+    .getByRole("button", { name: "Open palm" })
+    .click();
+  await expect(page.getByTestId("gesture-preview")).toContainText("Ready");
+  await expect(page.locator(".gesture-cursor.orbiting")).toBeVisible({
+    timeout: 8_000,
+  });
+  await expect
+    .poll(() =>
+      page.getByTestId("vase-viewport").getAttribute("data-camera-azimuth"),
+    )
+    .not.toBe(beforeAzimuth);
+  expect(await savedDesign(page)).toEqual(before);
+  await page.getByTestId("gesture-mode-toggle").click();
+  await expect(page.getByTestId("gesture-preview")).toHaveCount(0);
+});
+
+test("local MediaPipe fallback initializes and camera shutdown stops every track", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = 480;
+    canvas.style.display = "none";
+    document.body.appendChild(canvas);
+    const context = canvas.getContext("2d")!;
+    context.fillStyle = "#20292b";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    const stream = canvas.captureStream(15);
+    (
+      window as typeof window & { __gestureTestStream?: MediaStream }
+    ).__gestureTestStream = stream;
+    navigator.mediaDevices.getUserMedia = async () => stream;
+    navigator.mediaDevices.enumerateDevices = async () => [];
+  });
+  await page.getByTestId("gesture-mode-toggle").click();
+  await page
+    .getByRole("dialog", { name: "Shape with hand gestures" })
+    .getByRole("button", { name: "Continue to camera" })
+    .click();
+  await expect(page.getByTestId("gesture-preview")).toContainText(
+    "Calibrating",
+    { timeout: 20_000 },
+  );
+  await expect(page.getByTestId("gesture-preview")).toContainText(
+    "No hand detected",
+  );
+  await page
+    .getByRole("dialog", { name: "Camera and framing" })
+    .getByRole("button", { name: "Cancel" })
+    .click();
+  await expect(page.getByTestId("gesture-preview")).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (
+          window as typeof window & { __gestureTestStream?: MediaStream }
+        ).__gestureTestStream
+          ?.getTracks()
+          .every((track) => track.readyState === "ended"),
+      ),
+    )
+    .toBe(true);
+});
+
 test("Rim Sculpt modes edit through commands and keep Orbit separate", async ({
   page,
 }) => {
