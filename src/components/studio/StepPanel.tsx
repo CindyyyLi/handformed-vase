@@ -1,11 +1,17 @@
-import { FILAMENT_COLORS, type VaseDesign } from "@/domain/vase-design";
+import {
+  FILAMENT_COLORS,
+  GRADIENT_LABELS,
+  MATERIAL_LABELS,
+  type BodyProfileSide,
+  type VaseDesign,
+} from "@/domain/vase-design";
 import type { DesignCommand, EditorCommand } from "@/editor/commands";
 import {
   generateVaseMesh,
   getMinimumCrossSectionRadius,
 } from "@/geometry/vase-mesh";
 import type { PrintValidationResult } from "@/validation/print-validation";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   OptionCards,
   PanelSection,
@@ -14,9 +20,10 @@ import {
   ToolNote,
 } from "./ControlPrimitives";
 import { CrossSectionEditor } from "./CrossSectionEditor";
+import { ReviewPurchase } from "./ReviewPurchase";
 import type { StudioStep } from "./StudioHeader";
 
-export type ShapeTool = "orbit" | "profile" | "point";
+export type ShapeTool = "profile" | "point";
 
 interface StepPanelProps {
   step: StudioStep;
@@ -26,6 +33,9 @@ interface StepPanelProps {
   emit: (command: EditorCommand) => void;
   onPreview: (command: DesignCommand | null) => void;
   onShapeToolChange: (tool: ShapeTool) => void;
+  profileSide: BodyProfileSide;
+  profileAzimuth: number;
+  onProfileSideChange: (side: BodyProfileSide) => void;
   onSave: () => void;
   onExport: () => void;
   onBackToEdit: () => void;
@@ -33,9 +43,12 @@ interface StepPanelProps {
 
 const colorLabels: Record<VaseDesign["color"], string> = {
   frostClear: "Frost Clear",
+  white: "White",
+  black: "Black",
   iceBlue: "Ice Blue",
   smoke: "Smoke",
-  softLavender: "Soft Lavender",
+  lavender: "Lavender",
+  sage: "Sage",
   amber: "Amber",
   neonLime: "Neon Lime",
 };
@@ -80,7 +93,9 @@ function BasePanel({
   design,
   emit,
   onPreview,
-}: Pick<StepPanelProps, "design" | "emit" | "onPreview">) {
+  profileAzimuth,
+}: Pick<StepPanelProps, "design" | "emit" | "onPreview" | "profileAzimuth">) {
+  const [showWheelMerge, setShowWheelMerge] = useState(false);
   return (
     <>
       <PanelSection eyebrow="Base · Mode" title="Choose how to shape">
@@ -91,7 +106,13 @@ function BasePanel({
             { value: "freeform", label: "Freeform" },
           ]}
           value={design.mode}
-          onChange={(mode) => emit({ type: "SET_MODE", mode })}
+          onChange={(mode) => {
+            if (mode === "wheel" && design.profileSymmetry === "independent") {
+              setShowWheelMerge(true);
+            } else {
+              emit({ type: "SET_MODE", mode });
+            }
+          }}
           testIdPrefix="mode"
         />
         <p className="mt-3 text-[10px] leading-relaxed text-[#7b8485]">
@@ -105,6 +126,40 @@ function BasePanel({
               Returning to Wheel restores circular symmetry while preserving
               your Body Profile and saved custom Cross Section.
             </ToolNote>
+            {showWheelMerge ? (
+              <div
+                className="profile-merge"
+                role="dialog"
+                aria-label="Choose Wheel profile"
+              >
+                <strong>Wheel requires one symmetric profile</strong>
+                <p>
+                  Choose how to combine the two sides before switching modes.
+                </p>
+                {(["average", "left", "right"] as const).map((strategy) => (
+                  <button
+                    key={strategy}
+                    onClick={() => {
+                      emit({
+                        type: "SET_MODE",
+                        mode: "wheel",
+                        mergeStrategy: strategy,
+                        viewAzimuth: profileAzimuth,
+                      });
+                      setShowWheelMerge(false);
+                    }}
+                    type="button"
+                  >
+                    {strategy === "average"
+                      ? "Average Both · Recommended"
+                      : `Use ${strategy[0].toUpperCase() + strategy.slice(1)}`}
+                  </button>
+                ))}
+                <button onClick={() => setShowWheelMerge(false)} type="button">
+                  Cancel
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </PanelSection>
@@ -193,18 +248,28 @@ function BasePanel({
 function ShapePanel({
   design,
   shapeTool,
+  emit,
   onShapeToolChange,
-}: Pick<StepPanelProps, "design" | "shapeTool" | "onShapeToolChange">) {
+  profileSide,
+  profileAzimuth,
+  onProfileSideChange,
+}: Pick<
+  StepPanelProps,
+  | "design"
+  | "shapeTool"
+  | "emit"
+  | "onShapeToolChange"
+  | "profileSide"
+  | "profileAzimuth"
+  | "onProfileSideChange"
+>) {
+  const [showMerge, setShowMerge] = useState(false);
   const tools =
     design.mode === "wheel"
-      ? ([
-          { value: "profile", label: "Body Profile" },
-          { value: "orbit", label: "Orbit" },
-        ] as const)
+      ? ([{ value: "profile", label: "Body Profile" }] as const)
       : ([
           { value: "profile", label: "Body Profile" },
           { value: "point", label: "Local Detail" },
-          { value: "orbit", label: "Orbit" },
         ] as const);
   return (
     <>
@@ -218,14 +283,95 @@ function ShapePanel({
         />
         <div className="mt-4">
           <ToolNote>
-            {shapeTool === "orbit"
-              ? "Drag in the viewport to rotate the camera. Orbit mode never edits the vase."
-              : shapeTool === "point"
-                ? "The existing 16-sector local deformation tool remains available for Freeform surface shaping."
-                : "The camera is locked to a near-orthographic side view. Pull the visible outline or click it to add a control point."}
+            {shapeTool === "point"
+              ? "The existing 16-sector local deformation tool remains available for Freeform surface shaping."
+              : "Orbit to any side angle, choose Edit This View, then pull the visible outline or click it to add a control point."}
           </ToolNote>
         </div>
       </PanelSection>
+
+      {design.mode === "freeform" && shapeTool === "profile" ? (
+        <PanelSection eyebrow="Shape · Symmetry" title="Control each side">
+          <SegmentedControl
+            label="Body profile symmetry"
+            options={[
+              { value: "symmetric", label: "Symmetric" },
+              { value: "independent", label: "Independent Sides" },
+            ]}
+            value={design.profileSymmetry}
+            onChange={(symmetry) => {
+              if (symmetry === "independent") {
+                emit({ type: "SET_PROFILE_SYMMETRY", symmetry });
+                onProfileSideChange("right");
+              } else {
+                setShowMerge(true);
+              }
+            }}
+            testIdPrefix="profile-symmetry"
+          />
+          {design.profileSymmetry === "independent" ? (
+            <div className="mt-3">
+              <SegmentedControl
+                label="Editing side"
+                options={[
+                  { value: "left", label: "Left" },
+                  { value: "right", label: "Right" },
+                ]}
+                value={profileSide === "left" ? "left" : "right"}
+                onChange={onProfileSideChange}
+                testIdPrefix="profile-side"
+              />
+            </div>
+          ) : null}
+          {showMerge ? (
+            <div
+              className="profile-merge"
+              role="dialog"
+              aria-label="Merge independent profiles"
+            >
+              <strong>Return to Symmetric?</strong>
+              <p>Choose how the two side curves become one shared profile.</p>
+              <button
+                autoFocus
+                onClick={() => {
+                  emit({
+                    type: "SET_PROFILE_SYMMETRY",
+                    symmetry: "symmetric",
+                    mergeStrategy: "average",
+                    viewAzimuth: profileAzimuth,
+                  });
+                  onProfileSideChange("shared");
+                  setShowMerge(false);
+                }}
+                type="button"
+              >
+                Average Both · Recommended
+              </button>
+              {(["left", "right"] as const).map((strategy) => (
+                <button
+                  key={strategy}
+                  onClick={() => {
+                    emit({
+                      type: "SET_PROFILE_SYMMETRY",
+                      symmetry: "symmetric",
+                      mergeStrategy: strategy,
+                      viewAzimuth: profileAzimuth,
+                    });
+                    onProfileSideChange("shared");
+                    setShowMerge(false);
+                  }}
+                  type="button"
+                >
+                  Use {strategy[0].toUpperCase() + strategy.slice(1)}
+                </button>
+              ))}
+              <button onClick={() => setShowMerge(false)} type="button">
+                Cancel
+              </button>
+            </div>
+          ) : null}
+        </PanelSection>
+      ) : null}
 
       <PanelSection eyebrow="Shape · Safety" title="Print-aware editing">
         <p className="text-[10px] leading-relaxed text-[#7b8485]">
@@ -374,6 +520,19 @@ function SurfacePanel({
         />
         {design.surface.pattern !== "none" ? (
           <div className="mt-5 space-y-5" data-testid="pattern-controls">
+            <SegmentedControl
+              label="Pattern intensity"
+              options={[
+                { value: "subtle", label: "Subtle" },
+                { value: "defined", label: "Defined" },
+                { value: "bold", label: "Bold" },
+              ]}
+              value={design.surface.intensity}
+              onChange={(intensity) =>
+                emit({ type: "SET_SURFACE", surface: { intensity } })
+              }
+              testIdPrefix="pattern-intensity"
+            />
             <RangeControl
               label="Pattern frequency"
               max={32}
@@ -384,18 +543,6 @@ function SurfacePanel({
               step={1}
               testId="pattern-frequency"
               value={design.surface.frequency}
-            />
-            <RangeControl
-              label="Pattern depth"
-              max={2.4}
-              min={0}
-              onChange={(depth) =>
-                emit({ type: "SET_SURFACE", surface: { depth } })
-              }
-              step={0.1}
-              testId="pattern-depth"
-              unit=" mm"
-              value={design.surface.depth}
             />
             <SegmentedControl
               label="Pattern direction"
@@ -452,20 +599,54 @@ function FinishPanel({
         />
       </PanelSection>
 
-      <PanelSection eyebrow="Finish · Material" title="Translucent PLA">
-        <div
-          aria-label="Material: Translucent PLA"
-          className="material-card"
-          data-testid="material-translucentPLA"
-        >
-          <span className="material-orb" />
-          <span>
-            <strong>Translucent PLA</strong>
-            <small>Frosted, layer-readable, FDM ready</small>
-          </span>
+      <PanelSection eyebrow="Finish · Material" title="Choose a PLA finish">
+        <OptionCards
+          columns={1}
+          label="Material"
+          onChange={(material) => emit({ type: "SET_MATERIAL", material })}
+          options={[
+            {
+              value: "translucentPLA",
+              label: "Translucent PLA",
+              description: "Frosted, layered, technological",
+            },
+            {
+              value: "mattePLA",
+              label: "Matte PLA",
+              description: "Soft highlights and low gloss",
+            },
+            {
+              value: "silkPLA",
+              label: "Silk PLA",
+              description: "Smooth, brighter highlights",
+            },
+          ]}
+          testIdPrefix="material"
+          value={design.material}
+        />
+      </PanelSection>
+
+      <PanelSection eyebrow="Finish · Gradient" title="Color over height">
+        <div className="gradient-options" role="group" aria-label="Gradient">
+          {(Object.keys(GRADIENT_LABELS) as VaseDesign["gradient"][]).map(
+            (gradient) => (
+              <button
+                aria-pressed={design.gradient === gradient}
+                className={design.gradient === gradient ? "selected" : ""}
+                data-gradient={gradient}
+                key={gradient}
+                onClick={() => emit({ type: "SET_GRADIENT", gradient })}
+                type="button"
+              >
+                <span />
+                {GRADIENT_LABELS[gradient]}
+              </button>
+            ),
+          )}
         </div>
         <p className="mt-3 text-[9px] leading-relaxed text-[#858d8d]">
-          This is the only supported production material in Phase 2.
+          Gradients preview vertically. Real gradient-filament transition
+          placement can vary during printing.
         </p>
       </PanelSection>
 
@@ -498,12 +679,8 @@ function ReviewPanel({
   design,
   validation,
   onSave,
-  onExport,
   onBackToEdit,
-}: Pick<
-  StepPanelProps,
-  "design" | "validation" | "onSave" | "onExport" | "onBackToEdit"
->) {
+}: Pick<StepPanelProps, "design" | "validation" | "onSave" | "onBackToEdit">) {
   const mesh = useMemo(() => generateVaseMesh(design), [design]);
   const maximumWidth = Math.max(
     mesh.bounds.max[0] - mesh.bounds.min[0],
@@ -570,7 +747,8 @@ function ReviewPanel({
             <dt>Surface</dt>
             <dd>
               {titleCase(design.geometryStyle)} ·{" "}
-              {titleCase(design.surface.pattern)}
+              {titleCase(design.surface.pattern)} ·{" "}
+              {titleCase(design.surface.intensity)}
             </dd>
           </div>
           <div>
@@ -582,7 +760,12 @@ function ReviewPanel({
           </div>
           <div>
             <dt>Filament</dt>
-            <dd>{colorLabels[design.color]} · Translucent PLA</dd>
+            <dd>
+              {MATERIAL_LABELS[design.material]} ·{" "}
+              {design.gradient === "none"
+                ? colorLabels[design.color]
+                : GRADIENT_LABELS[design.gradient]}
+            </dd>
           </div>
         </dl>
       </PanelSection>
@@ -609,15 +792,7 @@ function ReviewPanel({
         >
           Save Design
         </button>
-        <button
-          className="review-secondary"
-          data-testid="review-export"
-          disabled={validation.status === "Cannot Apply"}
-          onClick={onExport}
-          type="button"
-        >
-          Export STL
-        </button>
+        <ReviewPurchase design={design} validation={validation} />
         <button
           className="review-link"
           data-testid="review-back-to-edit"

@@ -7,6 +7,7 @@ import { applyDesignCommand } from "@/editor/commands";
 import {
   generateVaseMesh,
   getCrossSectionPoints,
+  getViewSilhouetteSample,
   sampleLocalOffset,
   sampleProfile,
   sampleSurfaceOffset,
@@ -43,6 +44,44 @@ describe("continuous parametric mesh generation", () => {
       );
       expect(mesh.sections.rimTriangles).toBe(64);
       expect(mesh.sections.baseTriangles).toBe(64);
+    },
+  );
+
+  it.each([0, 45, 90, 180, 359])(
+    "maps the current visible silhouette to a persistent object-space direction at %d°",
+    (degrees) => {
+      let design = applyDesignCommand(freeform(), {
+        type: "SET_PROFILE_SYMMETRY",
+        symmetry: "independent",
+      });
+      const azimuth = (degrees * Math.PI) / 180;
+      const leftBefore = getViewSilhouetteSample(design, 0.5, azimuth, "left");
+      const rightBefore = getViewSilhouetteSample(
+        design,
+        0.5,
+        azimuth,
+        "right",
+      );
+      design = applyDesignCommand(design, {
+        type: "MOVE_BODY_PROFILE_POINT",
+        side: "left",
+        directionAngle: leftBefore.angle,
+        pointId: "profile-middle",
+        scale: 70,
+      });
+      const leftAfter = getViewSilhouetteSample(design, 0.5, azimuth, "left");
+      const rightAfter = getViewSilhouetteSample(design, 0.5, azimuth, "right");
+      expect(leftAfter.screenDistance).toBeLessThan(
+        leftBefore.screenDistance - 10,
+      );
+      expect(rightAfter.screenDistance).toBeCloseTo(
+        rightBefore.screenDistance,
+        4,
+      );
+      expect(
+        getViewSilhouetteSample(design, 0.5, azimuth + Math.PI, "right")
+          .screenDistance,
+      ).toBeGreaterThan(60);
     },
   );
 
@@ -252,5 +291,53 @@ describe("continuous parametric mesh generation", () => {
     expect(generateVaseMesh(design, options)).toEqual(
       generateVaseMesh(design, options),
     );
+  });
+
+  it.each(["round", "oval", "square", "custom"] as const)(
+    "applies independent side profiles smoothly to %s sections before transforms",
+    (crossSection) => {
+      let design = preset(crossSection);
+      design = applyDesignCommand(design, {
+        type: "SET_PROFILE_SYMMETRY",
+        symmetry: "independent",
+      });
+      design = applyDesignCommand(design, {
+        type: "MOVE_BODY_PROFILE_POINT",
+        side: "left",
+        pointId: "profile-middle",
+        scale: 70,
+      });
+      const points = getCrossSectionPoints(design, 0.5, 64);
+      const right = points[0];
+      const left = points[32];
+      const frontSeam = points[16];
+      const backSeam = points[48];
+      expect(Math.abs(left.x)).toBeGreaterThan(Math.abs(right.x));
+      expect(Math.abs(frontSeam.x)).toBeLessThan(0.01);
+      expect(Math.abs(backSeam.x)).toBeLessThan(0.01);
+      expect(points[0].x).toBeCloseTo(points.at(-1)!.x);
+      expect(points[0].z).toBeCloseTo(points.at(-1)!.z);
+    },
+  );
+
+  it("produces measurably distinct Subtle, Defined, and Bold relief", () => {
+    const offsets = (["subtle", "defined", "bold"] as const).map(
+      (intensity) => {
+        const design = applyDesignCommand(freeform(), {
+          type: "SET_SURFACE",
+          surface: {
+            pattern: "wideRibs",
+            depth: 1.8,
+            frequency: 8,
+            direction: "vertical",
+            intensity,
+          },
+        });
+        return sampleSurfaceOffset(design, 0.5, 0);
+      },
+    );
+    expect(offsets[0]).toBeGreaterThan(0.5);
+    expect(offsets[1]).toBeGreaterThan(offsets[0] * 1.5);
+    expect(offsets[2]).toBeGreaterThan(offsets[1] * 1.5);
   });
 });

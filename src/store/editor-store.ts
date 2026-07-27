@@ -11,7 +11,9 @@ import {
 } from "@/validation/print-validation";
 import { create } from "zustand";
 
-export const STORAGE_KEY = "handformed:vase-design:v3";
+export const STORAGE_KEY = "handformed:vase-design:v5";
+export const PHASE_FOUR_STORAGE_KEY = "handformed:vase-design:v4";
+export const PHASE_THREE_STORAGE_KEY = "handformed:vase-design:v3";
 export const PHASE_TWO_STORAGE_KEY = "handformed:vase-design:v2";
 export const LEGACY_STORAGE_KEY = "handformed:vase-design:v1";
 
@@ -119,12 +121,22 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   loadLocally: () => {
     try {
       const current = localStorage.getItem(STORAGE_KEY);
-      const phaseTwo = current
+      const phaseFour = current
         ? null
-        : localStorage.getItem(PHASE_TWO_STORAGE_KEY);
+        : localStorage.getItem(PHASE_FOUR_STORAGE_KEY);
+      const phaseThree =
+        current || phaseFour
+          ? null
+          : localStorage.getItem(PHASE_THREE_STORAGE_KEY);
+      const phaseTwo =
+        current || phaseFour || phaseThree
+          ? null
+          : localStorage.getItem(PHASE_TWO_STORAGE_KEY);
       const legacy =
-        current || phaseTwo ? null : localStorage.getItem(LEGACY_STORAGE_KEY);
-      const saved = current ?? phaseTwo ?? legacy;
+        current || phaseFour || phaseThree || phaseTwo
+          ? null
+          : localStorage.getItem(LEGACY_STORAGE_KEY);
+      const saved = current ?? phaseFour ?? phaseThree ?? phaseTwo ?? legacy;
       if (!saved) {
         set({ isInitialized: true, loadNotice: null });
         return false;
@@ -139,8 +151,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         selectedRing: Math.min(get().selectedRing, design.rings.length - 1),
         isInitialized: true,
         loadNotice:
-          phaseTwo || legacy
-            ? "Your saved vase was upgraded to the new continuous editors."
+          phaseFour || phaseThree || phaseTwo || legacy
+            ? "Your saved vase was upgraded to Version 4 without changing its shape."
             : null,
       });
       return true;

@@ -1,4 +1,4 @@
-import type { VaseDesign } from "@/domain/vase-design";
+import { MATERIAL_LABELS, type VaseDesign } from "@/domain/vase-design";
 import type { EditorCommand } from "@/editor/commands";
 import {
   generateVaseMesh,
@@ -12,7 +12,7 @@ interface PrintPanelProps {
   design: VaseDesign;
   validation: PrintValidationResult;
   emit: (command: EditorCommand) => void;
-  onExport: () => void;
+  onExport?: () => void;
 }
 
 function statusColor(status: PrintValidationResult["status"]): string {
@@ -21,12 +21,7 @@ function statusColor(status: PrintValidationResult["status"]): string {
   return "bg-[#a55347]";
 }
 
-export function PrintPanel({
-  design,
-  validation,
-  emit,
-  onExport,
-}: PrintPanelProps) {
+export function PrintPanel({ design, validation, emit }: PrintPanelProps) {
   const mesh = useMemo(
     () =>
       generateVaseMesh(design, {
@@ -61,7 +56,7 @@ export function PrintPanel({
           </div>
           <div className="dimension-row">
             <dt>Material</dt>
-            <dd>Translucent PLA</dd>
+            <dd>{MATERIAL_LABELS[design.material]}</dd>
           </div>
         </dl>
       </PanelSection>
@@ -131,15 +126,9 @@ export function PrintPanel({
       </PanelSection>
 
       <div className="mt-auto p-5">
-        <button
-          className="export-button"
-          data-testid="export-stl"
-          disabled={validation.status === "Cannot Apply"}
-          onClick={onExport}
-          type="button"
-        >
-          Export STL <span aria-hidden="true">↓</span>
-        </button>
+        <p className="text-center text-[10px] font-semibold text-[#4e5c5f]">
+          STL purchase is available in Review.
+        </p>
         <p className="mt-2 text-center text-[9px] text-[#929a9a]">
           Millimetres · Printable geometry
         </p>

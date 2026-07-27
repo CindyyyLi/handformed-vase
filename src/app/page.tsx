@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { LandingVaseMorph } from "@/components/landing/LandingVaseMorph";
 
 export default function Home() {
   return (
@@ -37,10 +38,7 @@ export default function Home() {
           <div className="ambient-orbit orbit-one" />
           <div className="ambient-orbit orbit-two" />
           <div className="vase-shadow" />
-          <div className="landing-vase">
-            <div className="vase-rim" />
-            <div className="vase-sheen" />
-          </div>
+          <LandingVaseMorph />
           <div className="object-note note-top">
             <span>01</span> Shape the profile
           </div>

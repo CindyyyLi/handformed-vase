@@ -7,6 +7,7 @@ import {
   sampleBodyProfileScale,
   sampleCustomCrossSectionRadius,
 } from "@/domain/parametric-curves";
+import { sampleAngularBodyProfileScale } from "@/domain/angular-profile";
 import type {
   CrossSectionPoint,
   MeshGenerationOptions,
@@ -130,6 +131,22 @@ export function sampleProfile(
   };
 }
 
+export function sampleProfileScaleAtAngle(
+  design: VaseDesign,
+  normalizedHeight: number,
+  angle: number,
+): number {
+  const shared = sampleBodyProfileScale(design.bodyProfile, normalizedHeight);
+  if (design.mode !== "freeform" || design.profileSymmetry !== "independent") {
+    return shared;
+  }
+  return sampleAngularBodyProfileScale(
+    design.angularBodyProfiles,
+    normalizedHeight,
+    angle,
+  );
+}
+
 function sampleRingAngularOffset(ring: VaseRing, angle: number): number {
   const normalized =
     (((angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2);
@@ -211,12 +228,25 @@ export function getMinimumCrossSectionRadius(
 ): number {
   const profile = sampleProfile(design, normalizedHeight);
   const scale = baseScale(design, normalizedHeight);
+  const independentMinimum =
+    design.mode === "freeform" && design.profileSymmetry === "independent"
+      ? Math.min(
+          ...design.angularBodyProfiles.map((angularProfile) =>
+            sampleBodyProfileScale(angularProfile.profile, normalizedHeight),
+          ),
+        ) /
+        Math.max(
+          EPSILON,
+          sampleBodyProfileScale(design.bodyProfile, normalizedHeight),
+        )
+      : 1;
   if (design.crossSection === "custom") {
     let minimum = Infinity;
     for (let index = 0; index < 128; index += 1) {
       minimum = Math.min(
         minimum,
         profile.radiusX *
+          independentMinimum *
           scale *
           sampleCustomCrossSectionRadius(
             design.customCrossSection,
@@ -228,7 +258,8 @@ export function getMinimumCrossSectionRadius(
   }
   return Math.max(
     EPSILON,
-    Math.min(profile.radiusX, profile.radiusY) * scale - inset,
+    Math.min(profile.radiusX, profile.radiusY) * scale * independentMinimum -
+      inset,
   );
 }
 
@@ -262,6 +293,26 @@ export function sampleSurfaceOffset(
   angle: number,
 ): number {
   if (design.surface.pattern === "none" || design.surface.depth <= 0) return 0;
+  const localRadius = Math.max(
+    EPSILON,
+    sampleProfileScaleAtAngle(design, normalizedHeight, angle),
+  );
+  const intensityScale = {
+    subtle: 0.55,
+    defined: 1,
+    bold: 1.9,
+  }[design.surface.intensity];
+  const patternScale =
+    design.surface.pattern === "wideRibs"
+      ? 1.35
+      : design.surface.pattern === "fineRibs"
+        ? 0.9
+        : 1.15;
+  const depth = Math.min(
+    4,
+    localRadius * 0.1,
+    design.surface.depth * intensityScale * patternScale,
+  );
   const frequency = design.surface.frequency;
   let phase: number;
   if (design.surface.direction === "horizontal") {
@@ -273,12 +324,12 @@ export function sampleSurfaceOffset(
   }
 
   if (design.surface.pattern === "wideRibs") {
-    return Math.pow(0.5 + 0.5 * Math.cos(phase), 2) * design.surface.depth;
+    return Math.pow(0.5 + 0.5 * Math.cos(phase), 2) * depth;
   }
   if (design.surface.pattern === "fineRibs") {
-    return Math.pow(0.5 + 0.5 * Math.cos(phase), 4) * design.surface.depth;
+    return Math.pow(0.5 + 0.5 * Math.cos(phase), 4) * depth;
   }
-  return (0.5 + 0.5 * Math.sin(phase)) * design.surface.depth;
+  return (0.5 + 0.5 * Math.sin(phase)) * depth;
 }
 
 function sectionPoint(
@@ -292,8 +343,20 @@ function sectionPoint(
 ): CrossSectionPoint {
   const profile = sampledProfile ?? sampleProfile(design, normalizedHeight);
   const scale = baseScale(design, normalizedHeight);
-  const baseRadiusX = Math.max(EPSILON, profile.radiusX * scale);
-  const baseRadiusY = Math.max(EPSILON, profile.radiusY * scale);
+  const sharedScale = Math.max(
+    EPSILON,
+    sampleBodyProfileScale(design.bodyProfile, normalizedHeight),
+  );
+  const asymmetricScale =
+    sampleProfileScaleAtAngle(design, normalizedHeight, angle) / sharedScale;
+  const baseRadiusX = Math.max(
+    EPSILON,
+    profile.radiusX * scale * asymmetricScale,
+  );
+  const baseRadiusY = Math.max(
+    EPSILON,
+    profile.radiusY * scale * asymmetricScale,
+  );
   const localOffset = sampleLocalOffset(design, normalizedHeight, angle);
   const patternOffset =
     inset > 0 ? 0 : sampleSurfaceOffset(design, normalizedHeight, angle);
@@ -348,6 +411,42 @@ export function getCrossSectionPoints(
     points.push(sectionPoint(design, normalizedHeight, angle, inset));
   }
   return points;
+}
+
+export interface SilhouetteSample {
+  angle: number;
+  screenDistance: number;
+}
+
+/**
+ * Finds the object-space pre-transform direction currently forming a visible
+ * silhouette edge. Projection includes cross-section style, twist, lean, local
+ * detail, and the angular body field, while the returned angle stays in the
+ * local shape frame used by body-profile commands.
+ */
+export function getViewSilhouetteSample(
+  design: VaseDesign,
+  normalizedHeight: number,
+  cameraAzimuth: number,
+  side: "left" | "right",
+): SilhouetteSample {
+  const screenRightX = Math.sin(cameraAzimuth);
+  const screenRightZ = -Math.cos(cameraAzimuth);
+  let selected: SilhouetteSample = {
+    angle: side === "left" ? Math.PI : 0,
+    screenDistance: side === "left" ? Infinity : -Infinity,
+  };
+  for (let index = 0; index < 96; index += 1) {
+    const angle = (index / 96) * Math.PI * 2;
+    const point = sectionPoint(design, normalizedHeight, angle, 0);
+    const screenDistance = point.x * screenRightX + point.z * screenRightZ;
+    const better =
+      side === "left"
+        ? screenDistance < selected.screenDistance
+        : screenDistance > selected.screenDistance;
+    if (better) selected = { angle, screenDistance };
+  }
+  return selected;
 }
 
 function appendPoint(positions: number[], point: CrossSectionPoint): number {

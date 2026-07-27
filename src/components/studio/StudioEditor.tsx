@@ -9,13 +9,20 @@ import {
   type DesignCommand,
   type EditorCommand,
 } from "@/editor/commands";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { BodyProfileSide } from "@/domain/vase-design";
 import { BodyProfileEditor } from "./BodyProfileEditor";
 import { PrintPanel } from "./PrintPanel";
-import { RingEditor } from "./RingEditor";
+import { RingEditor, type DetailResponse, type DetailSize } from "./RingEditor";
 import { StepPanel, type ShapeTool } from "./StepPanel";
 import { STUDIO_STEPS, StudioHeader, type StudioStep } from "./StudioHeader";
-import { VaseViewport, type SurfaceRegion } from "./VaseViewport";
+import {
+  VaseViewport,
+  BODY_PROFILE_MAX_CAMERA_ELEVATION,
+  type CameraView,
+  type SurfaceRegion,
+  type ViewPreset,
+} from "./VaseViewport";
 
 const stepCopy: Record<Exclude<StudioStep, "shape">, [string, string]> = {
   base: [
@@ -32,13 +39,15 @@ const stepCopy: Record<Exclude<StudioStep, "shape">, [string, string]> = {
   ],
   finish: [
     "Finish the printable object",
-    "Rim and base profiles stay connected while translucent PLA color controls only the visual finish.",
+    "Rim and base profiles stay connected while material, solid color, and gradients remain visual finish metadata.",
   ],
   review: [
     "Inspect every angle",
     "The camera rotates automatically; dimensions and the current print status remain live.",
   ],
 };
+
+type OrbitSource = "button" | "space" | "auto";
 
 export function StudioEditor() {
   const {
@@ -67,6 +76,23 @@ export function StudioEditor() {
   const [saved, setSaved] = useState(false);
   const [activeStep, setActiveStep] = useState<StudioStep>("base");
   const [shapeTool, setShapeTool] = useState<ShapeTool>("profile");
+  const [profileSide, setProfileSide] = useState<BodyProfileSide>("shared");
+  const [orbitSource, setOrbitSource] = useState<OrbitSource | null>(null);
+  const orbitSourceRef = useRef<OrbitSource | null>(null);
+  const editingToolBeforeOrbit = useRef<ShapeTool>("profile");
+  const [cameraView, setCameraView] = useState<CameraView>({
+    azimuth: Math.PI / 2,
+    elevation: 0.07,
+    zoom: 174,
+  });
+  const [profileAzimuth, setProfileAzimuth] = useState(Math.PI / 2);
+  const [viewRequest, setViewRequest] = useState<{
+    preset: ViewPreset;
+    nonce: number;
+  }>({ preset: "front", nonce: 0 });
+  const [detailSize, setDetailSize] = useState<DetailSize>("medium");
+  const [detailResponse, setDetailResponse] =
+    useState<DetailResponse>("normal");
   const [previewCommand, setPreviewCommand] = useState<DesignCommand | null>(
     null,
   );
@@ -78,12 +104,15 @@ export function StudioEditor() {
     loadLocally();
   }, [loadLocally]);
 
-  const effectiveSelectedProfilePointId = design.bodyProfile.some(
+  const activeProfile =
+    design.profileSymmetry === "independent"
+      ? design.angularBodyProfiles[0].profile
+      : design.bodyProfile;
+  const effectiveSelectedProfilePointId = activeProfile.some(
     (point) => point.id === selectedProfilePointId,
   )
     ? selectedProfilePointId
-    : (design.bodyProfile[Math.floor(design.bodyProfile.length / 2)]?.id ??
-      null);
+    : (activeProfile[Math.floor(activeProfile.length / 2)]?.id ?? null);
 
   const previewDesign = useMemo(
     () =>
@@ -123,6 +152,11 @@ export function StudioEditor() {
     adapter.emit({ type: "RESET_DESIGN" });
     setActiveStep("base");
     setShapeTool("profile");
+    editingToolBeforeOrbit.current = "profile";
+    setProfileSide("shared");
+    orbitSourceRef.current = null;
+    setOrbitSource(null);
+    setProfileAzimuth(Math.PI / 2);
     setPreviewCommand(null);
     setSelectedProfilePointId("profile-middle");
   };
@@ -135,10 +169,14 @@ export function StudioEditor() {
       : null;
   const effectiveShapeTool: ShapeTool =
     design.mode === "wheel" && shapeTool === "point" ? "profile" : shapeTool;
-  const viewportTool: ShapeTool =
-    activeStep === "shape" ? effectiveShapeTool : "orbit";
+  const viewportTool: ShapeTool = effectiveShapeTool;
+  const orbitModeActive = orbitSource !== null;
+  const manualOrbitActive = orbitSource === "button";
+  const autoRotate = orbitSource === "auto";
+  const geometryEditingActive = activeStep === "shape" && !orbitModeActive;
+  const cameraControlsActive = orbitModeActive || activeStep === "review";
   const localEditing =
-    activeStep === "shape" &&
+    geometryEditingActive &&
     design.mode === "freeform" &&
     effectiveShapeTool === "point";
 
@@ -146,6 +184,88 @@ export function StudioEditor() {
     selectRing(region.ringIndex);
     selectSector(region.sectorIndex);
   };
+
+  const requestView = (preset: ViewPreset) => {
+    setViewRequest((current) => ({
+      preset,
+      nonce: current.nonce + 1,
+    }));
+    const azimuths: Partial<Record<ViewPreset, number>> = {
+      front: Math.PI / 2,
+      side: 0,
+      reset: Math.atan2(4.5, 3.5),
+    };
+    if (azimuths[preset] !== undefined) {
+      setProfileAzimuth(azimuths[preset]);
+    }
+  };
+
+  const enterOrbit = useCallback(
+    (source: OrbitSource) => {
+      if (source === "space" && orbitSourceRef.current !== null) return;
+      if (orbitSourceRef.current === null) {
+        editingToolBeforeOrbit.current = effectiveShapeTool;
+      }
+      setPreviewCommand(null);
+      orbitSourceRef.current = source;
+      setOrbitSource(source);
+    },
+    [effectiveShapeTool],
+  );
+
+  const resumeEditing = useCallback(() => {
+    orbitSourceRef.current = null;
+    setOrbitSource(null);
+    setShapeTool(
+      design.mode === "wheel" && editingToolBeforeOrbit.current === "point"
+        ? "profile"
+        : editingToolBeforeOrbit.current,
+    );
+    setProfileAzimuth(cameraView.azimuth);
+  }, [cameraView.azimuth, design.mode]);
+
+  const frontAndEdit = () => {
+    requestView("front");
+    orbitSourceRef.current = null;
+    setOrbitSource(null);
+    setShapeTool(
+      design.mode === "wheel" && editingToolBeforeOrbit.current === "point"
+        ? "profile"
+        : editingToolBeforeOrbit.current,
+    );
+    setProfileAzimuth(Math.PI / 2);
+  };
+
+  useEffect(() => {
+    const isTypingTarget = (target: EventTarget | null) =>
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      (target instanceof HTMLElement && target.isContentEditable);
+    const keyDown = (event: KeyboardEvent) => {
+      if (isTypingTarget(event.target)) return;
+      if (event.code === "Space") {
+        event.preventDefault();
+        if (!event.repeat) enterOrbit("space");
+      } else if (event.key === "Escape" && orbitSourceRef.current !== null) {
+        resumeEditing();
+      }
+    };
+    const finishTemporaryOrbit = () => {
+      if (orbitSourceRef.current === "space") resumeEditing();
+    };
+    const keyUp = (event: KeyboardEvent) => {
+      if (event.code === "Space") finishTemporaryOrbit();
+    };
+    window.addEventListener("keydown", keyDown);
+    window.addEventListener("keyup", keyUp);
+    window.addEventListener("blur", finishTemporaryOrbit);
+    return () => {
+      window.removeEventListener("keydown", keyDown);
+      window.removeEventListener("keyup", keyUp);
+      window.removeEventListener("blur", finishTemporaryOrbit);
+    };
+  }, [enterOrbit, resumeEditing]);
 
   return (
     <main
@@ -177,7 +297,14 @@ export function StudioEditor() {
           onExport={handleExport}
           onPreview={setPreviewCommand}
           onSave={handleSave}
-          onShapeToolChange={setShapeTool}
+          onShapeToolChange={(tool) => {
+            if (orbitSourceRef.current !== null) return;
+            editingToolBeforeOrbit.current = tool;
+            setShapeTool(tool);
+          }}
+          onProfileSideChange={setProfileSide}
+          profileAzimuth={profileAzimuth}
+          profileSide={profileSide}
           shapeTool={effectiveShapeTool}
           step={activeStep}
           validation={validation}
@@ -186,6 +313,24 @@ export function StudioEditor() {
           <VaseViewport
             design={previewDesign}
             localEditing={localEditing}
+            autoRotate={autoRotate}
+            orbitActive={cameraControlsActive}
+            orbitButtonActive={manualOrbitActive}
+            orbitModeActive={orbitModeActive}
+            canResumeEditing={activeStep !== "review"}
+            geometryEditingActive={geometryEditingActive}
+            cameraView={cameraView}
+            onCameraViewChange={setCameraView}
+            onEditThisView={resumeEditing}
+            onFrontAndEdit={frontAndEdit}
+            onAutoRotateChange={(active) =>
+              active ? enterOrbit("auto") : resumeEditing()
+            }
+            onOrbitChange={(active) => {
+              if (active) enterOrbit("button");
+              else resumeEditing();
+            }}
+            onView={requestView}
             onApplyPoint={(region, radialDelta) =>
               adapter.emit({
                 type: "APPLY_LOCAL_OFFSET",
@@ -193,6 +338,7 @@ export function StudioEditor() {
                 radialDelta,
                 verticalFalloff: falloff,
                 angularFalloff,
+                response: detailResponse,
               })
             }
             onSelectRegion={handleSelectRegion}
@@ -200,32 +346,52 @@ export function StudioEditor() {
             onCommit={commitCommand}
             onPreview={setPreviewCommand}
             onSelectProfilePoint={setSelectedProfilePointId}
+            onSelectProfileSide={setProfileSide}
+            profileSide={profileSide}
+            profileAzimuth={profileAzimuth}
             reviewMode={activeStep === "review"}
             selectedProfilePointId={effectiveSelectedProfilePointId}
             selectedRing={selectedRing}
             selectedSector={selectedSector}
             shapeTool={viewportTool}
+            viewRequest={viewRequest}
           />
           <div className="studio-bottom">
             {activeStep === "shape" && effectiveShapeTool === "profile" ? (
               <BodyProfileEditor
+                cameraAzimuth={profileAzimuth}
                 design={previewDesign}
+                disabled={
+                  !geometryEditingActive ||
+                  Math.abs(cameraView.elevation) >=
+                    BODY_PROFILE_MAX_CAMERA_ELEVATION
+                }
                 emit={commitCommand}
+                profileSide={profileSide}
                 onSelectPoint={setSelectedProfilePointId}
                 selectedPointId={effectiveSelectedProfilePointId}
               />
             ) : activeStep === "shape" ? (
               <RingEditor
                 angularFalloff={angularFalloff}
+                detailSize={detailSize}
                 design={previewDesign}
                 emit={commitCommand}
                 falloff={falloff}
+                onDetailSizeChange={(size) => {
+                  setDetailSize(size);
+                  const amount = { small: 0.25, medium: 0.45, large: 0.78 }[
+                    size
+                  ];
+                  setFalloff(amount);
+                  setAngularFalloff(amount);
+                }}
+                onResponseChange={setDetailResponse}
                 onAngularFalloffChange={setAngularFalloff}
                 onFalloffChange={setFalloff}
-                onSelectRing={selectRing}
                 selectedRing={selectedRing}
                 selectedSector={selectedSector}
-                shapeTool={effectiveShapeTool}
+                response={detailResponse}
               />
             ) : (
               <section className="step-footer-copy">

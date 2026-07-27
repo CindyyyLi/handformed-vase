@@ -99,63 +99,94 @@ function validateBodyProfile(
   design: VaseDesign,
   messages: ValidationMessage[],
 ): void {
-  for (let index = 0; index < design.bodyProfile.length; index += 1) {
-    const point = design.bodyProfile[index];
-    if (!Number.isFinite(point.scale) || point.scale <= 0) {
-      message(
-        messages,
-        "invalid-body-scale",
-        "error",
-        "One Body Profile point has an invalid width.",
-      );
-      continue;
-    }
-    if (point.scale < PRINT_LIMITS.minimumBodyScale) {
-      message(
-        messages,
-        "body-scale-narrow",
-        "error",
-        "Widen the narrowest Body Profile point for a printable inner wall.",
-      );
-    }
-    const previous = design.bodyProfile[index - 1];
-    if (previous) {
-      const heightGap = point.normalizedHeight - previous.normalizedHeight;
-      if (heightGap <= 0) {
+  const profiles =
+    design.profileSymmetry === "independent"
+      ? design.angularBodyProfiles.map(
+          (angularProfile, index) =>
+            [`angle-${index}`, angularProfile.profile] as const,
+        )
+      : [["shared", design.bodyProfile] as const];
+  for (const [, profile] of profiles) {
+    for (let index = 0; index < profile.length; index += 1) {
+      const point = profile[index];
+      if (!Number.isFinite(point.scale) || point.scale <= 0) {
         message(
           messages,
-          heightGap === 0 ? "duplicate-profile-height" : "profile-order",
+          "invalid-body-scale",
           "error",
-          heightGap === 0
-            ? "Two Body Profile points occupy the same height."
-            : "Body Profile points must stay ordered from bottom to top.",
+          "One Body Profile point has an invalid width.",
         );
-      } else if (
-        heightGap < 0.3 &&
-        Math.abs(point.scale - previous.scale) >
-          PRINT_LIMITS.maximumNearbyProfileChange
-      ) {
+        continue;
+      }
+      if (point.scale < PRINT_LIMITS.minimumBodyScale) {
         message(
           messages,
-          "abrupt-profile",
-          "warning",
-          "Soften the transition between nearby Body Profile points.",
+          "body-scale-narrow",
+          "error",
+          "Widen the narrowest Body Profile point for a printable inner wall.",
         );
+      }
+      const previous = profile[index - 1];
+      if (previous) {
+        const heightGap = point.normalizedHeight - previous.normalizedHeight;
+        if (heightGap <= 0) {
+          message(
+            messages,
+            heightGap === 0 ? "duplicate-profile-height" : "profile-order",
+            "error",
+            heightGap === 0
+              ? "Two Body Profile points occupy the same height."
+              : "Body Profile points must stay ordered from bottom to top.",
+          );
+        } else if (
+          heightGap < 0.3 &&
+          Math.abs(point.scale - previous.scale) >
+            PRINT_LIMITS.maximumNearbyProfileChange
+        ) {
+          message(
+            messages,
+            "abrupt-profile",
+            "warning",
+            "Soften the transition between nearby Body Profile points.",
+          );
+        }
+      }
+    }
+
+    for (let sample = 0; sample <= 128; sample += 1) {
+      const scale = sampleBodyProfileScale(profile, sample / 128);
+      if (!Number.isFinite(scale) || scale <= 0) {
+        message(
+          messages,
+          "profile-spline-invalid",
+          "error",
+          "The Body Profile curve produced an invalid intermediate width.",
+        );
+        break;
       }
     }
   }
-
-  for (let sample = 0; sample <= 128; sample += 1) {
-    const scale = sampleBodyProfileScale(design.bodyProfile, sample / 128);
-    if (!Number.isFinite(scale) || scale <= 0) {
-      message(
-        messages,
-        "profile-spline-invalid",
-        "error",
-        "The Body Profile curve produced an invalid intermediate width.",
+  if (
+    design.profileSymmetry === "independent" &&
+    design.angularBodyProfiles[0].profile.some((point, pointIndex) => {
+      if (
+        pointIndex === 0 ||
+        pointIndex === design.angularBodyProfiles[0].profile.length - 1
+      ) {
+        return false;
+      }
+      const scales = design.angularBodyProfiles.map(
+        (angularProfile) => angularProfile.profile[pointIndex].scale,
       );
-      break;
-    }
+      return Math.max(...scales) - Math.min(...scales) > 42;
+    })
+  ) {
+    message(
+      messages,
+      "extreme-asymmetry",
+      "warning",
+      "Soften abrupt differences around the angular body profile to reduce fragile overhangs.",
+    );
   }
 }
 
@@ -258,6 +289,65 @@ function validateCustomCrossSection(
       "cross-section-narrow",
       "warning",
       "One part of the custom Cross Section is close to the inner-wall limit.",
+    );
+  }
+}
+
+function validateMeshTopology(
+  mesh: VaseMeshData,
+  messages: ValidationMessage[],
+): void {
+  const vertexKey = (index: number) => {
+    const offset = index * 3;
+    return `${mesh.positions[offset].toFixed(4)},${mesh.positions[
+      offset + 1
+    ].toFixed(4)},${mesh.positions[offset + 2].toFixed(4)}`;
+  };
+  const edges = new Map<string, number>();
+  let degenerate = false;
+  for (let index = 0; index < mesh.indices.length; index += 3) {
+    const vertices = [
+      vertexKey(mesh.indices[index]),
+      vertexKey(mesh.indices[index + 1]),
+      vertexKey(mesh.indices[index + 2]),
+    ];
+    if (new Set(vertices).size < 3) degenerate = true;
+    for (const [first, second] of [
+      [vertices[0], vertices[1]],
+      [vertices[1], vertices[2]],
+      [vertices[2], vertices[0]],
+    ]) {
+      const edge = first < second ? `${first}|${second}` : `${second}|${first}`;
+      edges.set(edge, (edges.get(edge) ?? 0) + 1);
+    }
+  }
+  if (degenerate) {
+    message(
+      messages,
+      "degenerate-triangle",
+      "error",
+      "The mesh contains a collapsed surface area; soften the latest detail.",
+    );
+  }
+  if ([...edges.values()].some((count) => count !== 2)) {
+    message(
+      messages,
+      "mesh-not-manifold",
+      "error",
+      "The printable shell is not closed and manifold; soften the latest extreme edit.",
+    );
+  }
+  const baseY = mesh.bounds.min[1];
+  const baseVertices = mesh.positions.filter(
+    (_value, index) =>
+      index % 3 === 1 && Math.abs(mesh.positions[index] - baseY) < 0.001,
+  );
+  if (baseVertices.length < 3) {
+    message(
+      messages,
+      "base-not-flat",
+      "error",
+      "Choose a flatter base so the vase can sit securely on the print bed.",
     );
   }
 }
@@ -375,6 +465,19 @@ export function validatePrint(
     );
   }
 
+  if (
+    design.surface.pattern !== "none" &&
+    design.surface.intensity === "bold" &&
+    design.surface.depth * 1.9 > PRINT_LIMITS.maximumPatternDepth
+  ) {
+    message(
+      messages,
+      "pattern-bold-clamped",
+      "warning",
+      "Bold relief is limited on narrow areas to protect the printable wall.",
+    );
+  }
+
   const baseRadius = getMinimumCrossSectionRadius(design, 0);
   if (design.lean.amount > baseRadius * 0.72) {
     message(
@@ -394,6 +497,9 @@ export function validatePrint(
 
   const widestRadius = Math.max(
     ...design.bodyProfile.map((point) => point.scale),
+    ...design.angularBodyProfiles.flatMap((angularProfile) =>
+      angularProfile.profile.map((point) => point.scale),
+    ),
   );
   const baseRing = design.rings[0];
   if (
@@ -427,6 +533,7 @@ export function validatePrint(
   }
 
   if (mesh) {
+    validateMeshTopology(mesh, messages);
     const meshWidth = mesh.bounds.max[0] - mesh.bounds.min[0];
     const meshHeight = mesh.bounds.max[1] - mesh.bounds.min[1];
     const meshDepth = mesh.bounds.max[2] - mesh.bounds.min[2];

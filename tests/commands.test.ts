@@ -1,5 +1,9 @@
 import { createDefaultVaseDesign } from "@/domain/default-vase";
 import {
+  sampleAngularBodyProfileScale,
+  viewSideDirection,
+} from "@/domain/angular-profile";
+import {
   BODY_PROFILE_MAX_POINTS,
   CUSTOM_CROSS_SECTION_MAX_POINTS,
 } from "@/domain/vase-design";
@@ -213,6 +217,197 @@ describe("Phase 3 editing commands", () => {
     expect(sculpted.rings[4].localOffsets[0].radialOffset).toBe(5);
     expect(sculpted.rings[4].localOffsets[1].radialOffset).toBeGreaterThan(0);
     expect(sculpted.rings[3].localOffsets[0].radialOffset).toBeGreaterThan(0);
+  });
+
+  it("copies the shared profile when enabling Independent Sides", () => {
+    const original = applyDesignCommand(freeform(), {
+      type: "MOVE_BODY_PROFILE_POINT",
+      pointId: "profile-middle",
+      scale: 63,
+    });
+    const independent = applyDesignCommand(original, {
+      type: "SET_PROFILE_SYMMETRY",
+      symmetry: "independent",
+    });
+    expect(independent.profileSymmetry).toBe("independent");
+    expect(
+      independent.angularBodyProfiles.every((angularProfile) =>
+        angularProfile.profile.every(
+          (point, index) => point.scale === original.bodyProfile[index].scale,
+        ),
+      ),
+    ).toBe(true);
+    expect(independent.angularBodyProfiles).toHaveLength(32);
+  });
+
+  it.each([0, 45, 90, 180, 359])(
+    "edits the current-view left direction at %d° without overwriting the opposite region",
+    (degrees) => {
+      const independent = applyDesignCommand(freeform(), {
+        type: "SET_PROFILE_SYMMETRY",
+        symmetry: "independent",
+      });
+      const azimuth = (degrees * Math.PI) / 180;
+      const leftDirection = viewSideDirection(azimuth, "left");
+      const rightDirection = viewSideDirection(azimuth, "right");
+      const edited = applyDesignCommand(independent, {
+        type: "MOVE_BODY_PROFILE_POINT",
+        side: "left",
+        directionAngle: leftDirection,
+        pointId: "profile-middle",
+        scale: 72,
+      });
+      expect(
+        sampleAngularBodyProfileScale(
+          edited.angularBodyProfiles,
+          0.5,
+          leftDirection,
+        ),
+      ).toBeCloseTo(72, 5);
+      expect(
+        sampleAngularBodyProfileScale(
+          edited.angularBodyProfiles,
+          0.5,
+          rightDirection,
+        ),
+      ).toBeCloseTo(50, 5);
+    },
+  );
+
+  it("keeps edits from separate viewing directions coexisting", () => {
+    let design = applyDesignCommand(freeform(), {
+      type: "SET_PROFILE_SYMMETRY",
+      symmetry: "independent",
+    });
+    design = applyDesignCommand(design, {
+      type: "MOVE_BODY_PROFILE_POINT",
+      side: "right",
+      directionAngle: 0,
+      pointId: "profile-middle",
+      scale: 70,
+    });
+    design = applyDesignCommand(design, {
+      type: "MOVE_BODY_PROFILE_POINT",
+      side: "right",
+      directionAngle: Math.PI / 2,
+      pointId: "profile-middle",
+      scale: 40,
+    });
+    expect(
+      sampleAngularBodyProfileScale(design.angularBodyProfiles, 0.5, 0),
+    ).toBeCloseTo(70, 5);
+    expect(
+      sampleAngularBodyProfileScale(
+        design.angularBodyProfiles,
+        0.5,
+        Math.PI / 2,
+      ),
+    ).toBeCloseTo(40, 5);
+    expect(
+      sampleAngularBodyProfileScale(design.angularBodyProfiles, 0.5, Math.PI),
+    ).toBeCloseTo(50, 5);
+  });
+
+  it("edits one independent direction without changing the opposite side", () => {
+    const independent = applyDesignCommand(freeform(), {
+      type: "SET_PROFILE_SYMMETRY",
+      symmetry: "independent",
+    });
+    const oppositeBefore = sampleAngularBodyProfileScale(
+      independent.angularBodyProfiles,
+      0.5,
+      0,
+    );
+    const edited = applyDesignCommand(independent, {
+      type: "MOVE_BODY_PROFILE_POINT",
+      side: "left",
+      directionAngle: Math.PI,
+      pointId: "profile-middle",
+      scale: 72,
+    });
+    expect(
+      sampleAngularBodyProfileScale(edited.angularBodyProfiles, 0.5, Math.PI),
+    ).toBeCloseTo(72);
+    expect(
+      sampleAngularBodyProfileScale(edited.angularBodyProfiles, 0.5, 0),
+    ).toBe(oppositeBefore);
+  });
+
+  it("merges Independent Sides with Average, Left, or Right", () => {
+    let independent = applyDesignCommand(freeform(), {
+      type: "SET_PROFILE_SYMMETRY",
+      symmetry: "independent",
+    });
+    independent = applyDesignCommand(independent, {
+      type: "MOVE_BODY_PROFILE_POINT",
+      side: "left",
+      pointId: "profile-middle",
+      scale: 70,
+    });
+    independent = applyDesignCommand(independent, {
+      type: "MOVE_BODY_PROFILE_POINT",
+      side: "right",
+      pointId: "profile-middle",
+      scale: 40,
+    });
+    const average = applyDesignCommand(independent, {
+      type: "SET_PROFILE_SYMMETRY",
+      symmetry: "symmetric",
+      mergeStrategy: "average",
+    });
+    expect(average.bodyProfile[1].scale).toBe(55);
+    const left = applyDesignCommand(independent, {
+      type: "SET_PROFILE_SYMMETRY",
+      symmetry: "symmetric",
+      mergeStrategy: "left",
+    });
+    expect(left.bodyProfile[1].scale).toBe(70);
+    const right = applyDesignCommand(independent, {
+      type: "SET_PROFILE_SYMMETRY",
+      symmetry: "symmetric",
+      mergeStrategy: "right",
+    });
+    expect(right.bodyProfile[1].scale).toBe(40);
+    expect(
+      applyDesignCommand(independent, { type: "SET_MODE", mode: "wheel" }),
+    ).toEqual(independent);
+    const wheel = applyDesignCommand(independent, {
+      type: "SET_MODE",
+      mode: "wheel",
+      mergeStrategy: "average",
+    });
+    expect(wheel.mode).toBe("wheel");
+    expect(wheel.profileSymmetry).toBe("symmetric");
+  });
+
+  it("applies noticeable response presets and radius-based safe clamps", () => {
+    const normal = applyDesignCommand(freeform(), {
+      type: "APPLY_LOCAL_OFFSET",
+      ringIndex: 4,
+      sectorIndex: 0,
+      radialDelta: 2,
+      response: "normal",
+    });
+    const strong = applyDesignCommand(freeform(), {
+      type: "APPLY_LOCAL_OFFSET",
+      ringIndex: 4,
+      sectorIndex: 0,
+      radialDelta: 2,
+      response: "strong",
+    });
+    expect(normal.rings[4].localOffsets[0].radialOffset).toBeCloseTo(4.7);
+    expect(strong.rings[4].localOffsets[0].radialOffset).toBeCloseTo(6.2);
+    const extreme = applyDesignCommand(freeform(), {
+      type: "APPLY_LOCAL_OFFSET",
+      ringIndex: 4,
+      sectorIndex: 0,
+      radialDelta: -100,
+      response: "strong",
+    });
+    expect(
+      extreme.rings[4].localOffsets[0].radialOffset,
+    ).toBeGreaterThanOrEqual(-12);
+    expect(extreme.rings[0].localOffsets[0].radialOffset).toBe(0);
   });
 });
 

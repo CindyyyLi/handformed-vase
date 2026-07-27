@@ -1,4 +1,5 @@
 import { createDefaultVaseDesign } from "@/domain/default-vase";
+import { sampleAngularBodyProfileScale } from "@/domain/angular-profile";
 import {
   LOCAL_SECTOR_COUNT,
   migrateVaseDesign,
@@ -68,8 +69,8 @@ function phaseOneDesign() {
   } as const;
 }
 
-describe("VaseDesign schema v3", () => {
-  it("accepts and round-trips the Phase 3 default design", () => {
+describe("VaseDesign schema v5 on the Version 4 product branch", () => {
+  it("accepts and round-trips the current default design", () => {
     const design = createDefaultVaseDesign();
     expect(vaseDesignSchema.safeParse(design).success).toBe(true);
     expect(parseVaseDesign(JSON.parse(JSON.stringify(design)))).toEqual(design);
@@ -78,7 +79,7 @@ describe("VaseDesign schema v3", () => {
   it("migrates Phase 2 rings into continuous Body Profile points", () => {
     const legacy = phaseTwoDesign();
     const migrated = migrateVaseDesign(legacy);
-    expect(migrated.schemaVersion).toBe(3);
+    expect(migrated.schemaVersion).toBe(5);
     expect(migrated.bodyProfile).toHaveLength(legacy.rings.length);
     expect(migrated.bodyProfile.map((point) => point.scale)).toEqual(
       legacy.rings.map((ring) => ring.radiusX),
@@ -86,7 +87,10 @@ describe("VaseDesign schema v3", () => {
     expect(migrated.rings).toEqual(legacy.rings);
     expect(migrated.crossSection).toBe("oval");
     expect(migrated.twist).toEqual(legacy.twist);
-    expect(migrated.surface).toEqual(legacy.surface);
+    expect(migrated.surface).toEqual({
+      ...legacy.surface,
+      intensity: "defined",
+    });
     expect(migrated.color).toBe("iceBlue");
     expect(migrated.customCrossSection).toHaveLength(8);
     expect(parseVaseDesign(legacy)).toEqual(migrated);
@@ -95,7 +99,7 @@ describe("VaseDesign schema v3", () => {
   it("continues to migrate Phase 1 saves through the Phase 2 model", () => {
     const legacy = phaseOneDesign();
     const migrated = migrateVaseDesign(legacy);
-    expect(migrated.schemaVersion).toBe(3);
+    expect(migrated.schemaVersion).toBe(5);
     expect(migrated.crossSection).toBe("square");
     expect(migrated.cornerRadius).toBe(12);
     expect(migrated.rings[4].localOffsets).toHaveLength(LOCAL_SECTOR_COUNT);
@@ -111,11 +115,87 @@ describe("VaseDesign schema v3", () => {
   it("rejects unsupported versions and invalid stored data", () => {
     const design = createDefaultVaseDesign();
     expect(
-      vaseDesignSchema.safeParse({ ...design, schemaVersion: 4 }).success,
+      vaseDesignSchema.safeParse({ ...design, schemaVersion: 6 }).success,
     ).toBe(false);
     expect(() =>
       parseVaseDesign({ schemaVersion: 2, rings: "invalid" }),
     ).toThrow();
+  });
+
+  it("migrates Version 3 designs as symmetric without changing their profile", () => {
+    const current = createDefaultVaseDesign();
+    const legacy = {
+      ...current,
+      schemaVersion: 3,
+      profileSymmetry: undefined,
+      leftBodyProfile: undefined,
+      rightBodyProfile: undefined,
+      angularBodyProfiles: undefined,
+      gradient: undefined,
+      surface: {
+        pattern: current.surface.pattern,
+        frequency: current.surface.frequency,
+        depth: current.surface.depth,
+        direction: current.surface.direction,
+      },
+      color: "softLavender",
+      material: "translucentPLA",
+    };
+    const migrated = parseVaseDesign(legacy);
+    expect(migrated.schemaVersion).toBe(5);
+    expect(migrated.profileSymmetry).toBe("symmetric");
+    expect(
+      migrated.angularBodyProfiles.every((angularProfile) =>
+        angularProfile.profile.every(
+          (point, index) => point.scale === current.bodyProfile[index].scale,
+        ),
+      ),
+    ).toBe(true);
+    expect(migrated.color).toBe("lavender");
+    expect(migrated.gradient).toBe("none");
+  });
+
+  it("migrates Version 4 fixed sides into the equivalent periodic angular field", () => {
+    const current = createDefaultVaseDesign();
+    const shared = structuredClone(current.bodyProfile);
+    const left = shared.map((point) => ({
+      ...point,
+      id: `left-${point.id}`,
+      scale: point.normalizedHeight === 0.5 ? 70 : point.scale,
+    }));
+    const right = shared.map((point) => ({
+      ...point,
+      id: `right-${point.id}`,
+      scale: point.normalizedHeight === 0.5 ? 40 : point.scale,
+    }));
+    const migrated = parseVaseDesign({
+      ...current,
+      schemaVersion: 4,
+      angularBodyProfiles: undefined,
+      mode: "freeform",
+      profileSymmetry: "independent",
+      leftBodyProfile: left,
+      rightBodyProfile: right,
+    });
+    expect(migrated.schemaVersion).toBe(5);
+    expect(migrated.profileSymmetry).toBe("independent");
+    expect(
+      sampleAngularBodyProfileScale(migrated.angularBodyProfiles, 0.5, Math.PI),
+    ).toBeCloseTo(70);
+    expect(
+      sampleAngularBodyProfileScale(migrated.angularBodyProfiles, 0.5, 0),
+    ).toBeCloseTo(40);
+    expect(
+      sampleAngularBodyProfileScale(
+        migrated.angularBodyProfiles,
+        0.5,
+        Math.PI / 2,
+      ),
+    ).toBeCloseTo(50);
+    expect(migrated.angularBodyProfiles[0].angle).toBe(0);
+    expect(migrated.angularBodyProfiles.at(-1)!.angle).toBeLessThan(
+      Math.PI * 2,
+    );
   });
 
   it("rejects unordered or duplicate Body Profile points", () => {
@@ -131,6 +211,22 @@ describe("VaseDesign schema v3", () => {
       vaseDesignSchema.safeParse({ ...design, bodyProfile: duplicateId })
         .success,
     ).toBe(false);
+  });
+
+  it("persists material, solid color, gradient, and pattern intensity", () => {
+    const design = {
+      ...createDefaultVaseDesign(),
+      material: "silkPLA" as const,
+      color: "sage" as const,
+      gradient: "rainbow" as const,
+      surface: {
+        ...createDefaultVaseDesign().surface,
+        pattern: "waves" as const,
+        depth: 1.8,
+        intensity: "bold" as const,
+      },
+    };
+    expect(parseVaseDesign(JSON.parse(JSON.stringify(design)))).toEqual(design);
   });
 
   it("rejects unordered custom points and asymmetric Wheel local detail", () => {

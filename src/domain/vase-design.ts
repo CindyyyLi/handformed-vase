@@ -1,6 +1,11 @@
 import { z } from "zod";
+import {
+  ANGULAR_BODY_PROFILE_COUNT,
+  createAngularBodyProfiles,
+  migrateSideProfilesToAngularField,
+} from "./angular-profile";
 
-export const SCHEMA_VERSION = 3 as const;
+export const SCHEMA_VERSION = 5 as const;
 export const LOCAL_SECTOR_COUNT = 16;
 export const BODY_PROFILE_MIN_POINTS = 2;
 export const BODY_PROFILE_MAX_POINTS = 16;
@@ -9,11 +14,29 @@ export const CUSTOM_CROSS_SECTION_MAX_POINTS = 16;
 
 export const FILAMENT_COLORS = {
   frostClear: "#dce8ea",
+  white: "#f5f3eb",
+  black: "#171b1d",
   iceBlue: "#8dc7df",
   smoke: "#69747c",
-  softLavender: "#b6a3cf",
+  lavender: "#b6a3cf",
+  sage: "#9db49f",
   amber: "#d89a4e",
   neonLime: "#a9e34b",
+} as const;
+
+export const MATERIAL_LABELS = {
+  translucentPLA: "Translucent PLA",
+  mattePLA: "Matte PLA",
+  silkPLA: "Silk PLA",
+} as const;
+
+export const GRADIENT_LABELS = {
+  none: "Solid color",
+  iceLavender: "Ice Blue → Lavender",
+  amberRose: "Amber → Rose",
+  limeBlue: "Lime → Blue",
+  smokeClear: "Smoke → Clear",
+  rainbow: "Rainbow",
 } as const;
 
 const stableIdSchema = z.string().min(1).max(48);
@@ -22,6 +45,18 @@ export const bodyProfilePointSchema = z.object({
   id: stableIdSchema,
   normalizedHeight: z.number().finite().min(0).max(1),
   scale: z.number().finite().min(8).max(125),
+});
+
+export const angularBodyProfileSchema = z.object({
+  angle: z
+    .number()
+    .finite()
+    .min(0)
+    .max(Math.PI * 2),
+  profile: z
+    .array(bodyProfilePointSchema)
+    .min(BODY_PROFILE_MIN_POINTS)
+    .max(BODY_PROFILE_MAX_POINTS),
 });
 
 export const customCrossSectionPointSchema = z.object({
@@ -67,6 +102,10 @@ export const vaseDesignSchema = z
       .array(bodyProfilePointSchema)
       .min(BODY_PROFILE_MIN_POINTS)
       .max(BODY_PROFILE_MAX_POINTS),
+    profileSymmetry: z.enum(["symmetric", "independent"]),
+    angularBodyProfiles: z
+      .array(angularBodyProfileSchema)
+      .length(ANGULAR_BODY_PROFILE_COUNT),
     customCrossSection: z
       .array(customCrossSectionPointSchema)
       .min(CUSTOM_CROSS_SECTION_MIN_POINTS)
@@ -91,18 +130,30 @@ export const vaseDesignSchema = z
       frequency: z.number().int().min(2).max(32),
       depth: z.number().finite().min(0).max(4),
       direction: z.enum(["vertical", "horizontal", "spiral"]),
+      intensity: z.enum(["subtle", "defined", "bold"]),
     }),
     rimStyle: z.enum(["straight", "flared", "wavy", "folded"]),
     baseStyle: z.enum(["flat", "rounded", "footed"]),
     color: z.enum([
       "frostClear",
+      "white",
+      "black",
       "iceBlue",
       "smoke",
-      "softLavender",
+      "lavender",
+      "sage",
       "amber",
       "neonLime",
     ]),
-    material: z.literal("translucentPLA"),
+    material: z.enum(["translucentPLA", "mattePLA", "silkPLA"]),
+    gradient: z.enum([
+      "none",
+      "iceLavender",
+      "amberRose",
+      "limeBlue",
+      "smokeClear",
+      "rainbow",
+    ]),
   })
   .superRefine((design, context) => {
     for (let index = 1; index < design.rings.length; index += 1) {
@@ -134,41 +185,78 @@ export const vaseDesignSchema = z
       });
     }
 
-    const profileIds = new Set<string>();
-    design.bodyProfile.forEach((point, index) => {
-      if (profileIds.has(point.id)) {
+    const validateProfile = (
+      profile: BodyProfilePoint[],
+      path: Array<string | number>,
+    ) => {
+      const profileIds = new Set<string>();
+      profile.forEach((point, index) => {
+        if (profileIds.has(point.id)) {
+          context.addIssue({
+            code: "custom",
+            path: [...path, index, "id"],
+            message: "Body Profile point IDs must be unique on each side.",
+          });
+        }
+        profileIds.add(point.id);
+        if (
+          index > 0 &&
+          point.normalizedHeight <= profile[index - 1].normalizedHeight
+        ) {
+          context.addIssue({
+            code: "custom",
+            path: [...path, index, "normalizedHeight"],
+            message: "Body Profile points must be ordered from bottom to top.",
+          });
+        }
+      });
+      if (profile[0].normalizedHeight !== 0) {
         context.addIssue({
           code: "custom",
-          path: ["bodyProfile", index, "id"],
-          message: "Body Profile point IDs must be unique.",
+          path: [...path, 0, "normalizedHeight"],
+          message: "The Body Profile must begin at the base.",
         });
       }
-      profileIds.add(point.id);
+      if (profile.at(-1)?.normalizedHeight !== 1) {
+        context.addIssue({
+          code: "custom",
+          path: [...path, profile.length - 1],
+          message: "The Body Profile must end at the rim.",
+        });
+      }
+    };
+    validateProfile(design.bodyProfile, ["bodyProfile"]);
+    design.angularBodyProfiles.forEach((angularProfile, index) => {
+      validateProfile(angularProfile.profile, [
+        "angularBodyProfiles",
+        index,
+        "profile",
+      ]);
+      const expectedAngle = (index / ANGULAR_BODY_PROFILE_COUNT) * Math.PI * 2;
+      if (Math.abs(angularProfile.angle - expectedAngle) > 0.000001) {
+        context.addIssue({
+          code: "custom",
+          path: ["angularBodyProfiles", index, "angle"],
+          message: "Angular Body Profiles must use the fixed periodic lattice.",
+        });
+      }
+      const reference = design.angularBodyProfiles[0]?.profile ?? [];
       if (
-        index > 0 &&
-        point.normalizedHeight <= design.bodyProfile[index - 1].normalizedHeight
+        angularProfile.profile.length !== reference.length ||
+        angularProfile.profile.some(
+          (point, pointIndex) =>
+            point.id !== reference[pointIndex]?.id ||
+            point.normalizedHeight !== reference[pointIndex]?.normalizedHeight,
+        )
       ) {
         context.addIssue({
           code: "custom",
-          path: ["bodyProfile", index, "normalizedHeight"],
-          message: "Body Profile points must be ordered from bottom to top.",
+          path: ["angularBodyProfiles", index, "profile"],
+          message:
+            "Angular Body Profiles must share the same vertical control lattice.",
         });
       }
     });
-    if (design.bodyProfile[0].normalizedHeight !== 0) {
-      context.addIssue({
-        code: "custom",
-        path: ["bodyProfile", 0, "normalizedHeight"],
-        message: "The Body Profile must begin at the base.",
-      });
-    }
-    if (design.bodyProfile.at(-1)?.normalizedHeight !== 1) {
-      context.addIssue({
-        code: "custom",
-        path: ["bodyProfile", design.bodyProfile.length - 1],
-        message: "The Body Profile must end at the rim.",
-      });
-    }
 
     const sectionIds = new Set<string>();
     design.customCrossSection.forEach((point, index) => {
@@ -193,7 +281,11 @@ export const vaseDesignSchema = z
     });
 
     if (design.mode === "wheel") {
-      if (design.crossSection !== "round" || design.twist.amount !== 0) {
+      if (
+        design.crossSection !== "round" ||
+        design.twist.amount !== 0 ||
+        design.profileSymmetry !== "symmetric"
+      ) {
         context.addIssue({
           code: "custom",
           path: ["mode"],
@@ -258,6 +350,33 @@ const phaseTwoDesignSchema = z.object({
   material: z.literal("translucentPLA"),
 });
 
+const phaseThreeDesignSchema = phaseTwoDesignSchema.extend({
+  schemaVersion: z.literal(3),
+  crossSection: z.enum(["round", "oval", "square", "custom"]),
+  bodyProfile: z
+    .array(bodyProfilePointSchema)
+    .min(BODY_PROFILE_MIN_POINTS)
+    .max(BODY_PROFILE_MAX_POINTS),
+  customCrossSection: z
+    .array(customCrossSectionPointSchema)
+    .min(CUSTOM_CROSS_SECTION_MIN_POINTS)
+    .max(CUSTOM_CROSS_SECTION_MAX_POINTS),
+});
+
+const phaseFourDesignSchema = z.object({
+  ...vaseDesignSchema.shape,
+  schemaVersion: z.literal(4),
+  angularBodyProfiles: z.never().optional(),
+  leftBodyProfile: z
+    .array(bodyProfilePointSchema)
+    .min(BODY_PROFILE_MIN_POINTS)
+    .max(BODY_PROFILE_MAX_POINTS),
+  rightBodyProfile: z
+    .array(bodyProfilePointSchema)
+    .min(BODY_PROFILE_MIN_POINTS)
+    .max(BODY_PROFILE_MAX_POINTS),
+});
+
 const phaseOneRingSchema = z.object({
   normalizedHeight: z.number().finite().min(0).max(1),
   radiusX: z.number().finite().positive(),
@@ -299,6 +418,9 @@ const phaseOneDesignSchema = z.object({
 export type VaseDesign = z.infer<typeof vaseDesignSchema>;
 export type VaseRing = z.infer<typeof vaseRingSchema>;
 export type BodyProfilePoint = z.infer<typeof bodyProfilePointSchema>;
+export type AngularBodyProfile = z.infer<typeof angularBodyProfileSchema>;
+export type BodyProfileSide = "shared" | "left" | "right";
+export type ProfileSymmetry = VaseDesign["profileSymmetry"];
 export type CustomCrossSectionPoint = z.infer<
   typeof customCrossSectionPointSchema
 >;
@@ -407,7 +529,9 @@ function phaseOneToPhaseTwo(
   });
 }
 
-function phaseTwoToPhaseThree(value: unknown): VaseDesign {
+function phaseTwoToPhaseThree(
+  value: unknown,
+): z.infer<typeof phaseThreeDesignSchema> {
   const legacy = phaseTwoDesignSchema.parse(value);
   const bodyProfile = legacy.rings.map((ring, index) => {
     const scale =
@@ -420,11 +544,47 @@ function phaseTwoToPhaseThree(value: unknown): VaseDesign {
       scale: Math.min(125, Math.max(8, scale)),
     };
   });
+  return phaseThreeDesignSchema.parse({
+    ...legacy,
+    schemaVersion: 3,
+    bodyProfile,
+    customCrossSection: createCircularCrossSectionPoints(),
+  });
+}
+
+function phaseThreeToPhaseFour(
+  value: unknown,
+): z.infer<typeof phaseFourDesignSchema> {
+  const legacy = phaseThreeDesignSchema.parse(value);
+  const bodyProfile = structuredClone(legacy.bodyProfile);
+  return phaseFourDesignSchema.parse({
+    ...legacy,
+    schemaVersion: 4,
+    profileSymmetry: "symmetric",
+    bodyProfile,
+    leftBodyProfile: structuredClone(bodyProfile),
+    rightBodyProfile: structuredClone(bodyProfile),
+    surface: { ...legacy.surface, intensity: "defined" },
+    color: legacy.color === "softLavender" ? "lavender" : legacy.color,
+    material: "translucentPLA",
+    gradient: "none",
+  });
+}
+
+function phaseFourToPhaseFive(value: unknown): VaseDesign {
+  const legacy = phaseFourDesignSchema.parse(value);
+  const angularBodyProfiles =
+    legacy.profileSymmetry === "independent"
+      ? migrateSideProfilesToAngularField(
+          legacy.bodyProfile,
+          legacy.leftBodyProfile,
+          legacy.rightBodyProfile,
+        )
+      : createAngularBodyProfiles(legacy.bodyProfile);
   return vaseDesignSchema.parse({
     ...legacy,
     schemaVersion: SCHEMA_VERSION,
-    bodyProfile,
-    customCrossSection: createCircularCrossSectionPoints(),
+    angularBodyProfiles,
   });
 }
 
@@ -435,9 +595,29 @@ export function migrateVaseDesign(value: unknown): VaseDesign {
     "schemaVersion" in value &&
     value.schemaVersion === 1
   ) {
-    return phaseTwoToPhaseThree(phaseOneToPhaseTwo(value));
+    return phaseFourToPhaseFive(
+      phaseThreeToPhaseFour(phaseTwoToPhaseThree(phaseOneToPhaseTwo(value))),
+    );
   }
-  return phaseTwoToPhaseThree(value);
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "schemaVersion" in value &&
+    value.schemaVersion === 2
+  ) {
+    return phaseFourToPhaseFive(
+      phaseThreeToPhaseFour(phaseTwoToPhaseThree(value)),
+    );
+  }
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "schemaVersion" in value &&
+    value.schemaVersion === 3
+  ) {
+    return phaseFourToPhaseFive(phaseThreeToPhaseFour(value));
+  }
+  return phaseFourToPhaseFive(value);
 }
 
 export function parseVaseDesign(value: unknown): VaseDesign {
@@ -445,7 +625,10 @@ export function parseVaseDesign(value: unknown): VaseDesign {
     typeof value === "object" &&
     value !== null &&
     "schemaVersion" in value &&
-    (value.schemaVersion === 1 || value.schemaVersion === 2)
+    (value.schemaVersion === 1 ||
+      value.schemaVersion === 2 ||
+      value.schemaVersion === 3 ||
+      value.schemaVersion === 4)
   ) {
     return migrateVaseDesign(value);
   }

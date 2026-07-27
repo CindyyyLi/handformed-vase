@@ -5,11 +5,21 @@ import {
   type VaseDesign,
   vaseDesignSchema,
 } from "./vase-design";
+import { createAngularBodyProfiles } from "./angular-profile";
 
 const DEFAULT_BODY_SCALE = 50;
 const LOCAL_RING_COUNT = 9;
 
 export function createDefaultVaseDesign(): VaseDesign {
+  const bodyProfile = [
+    { id: "profile-bottom", normalizedHeight: 0, scale: DEFAULT_BODY_SCALE },
+    {
+      id: "profile-middle",
+      normalizedHeight: 0.5,
+      scale: DEFAULT_BODY_SCALE,
+    },
+    { id: "profile-top", normalizedHeight: 1, scale: DEFAULT_BODY_SCALE },
+  ];
   return vaseDesignSchema.parse({
     schemaVersion: SCHEMA_VERSION,
     mode: "wheel",
@@ -19,15 +29,9 @@ export function createDefaultVaseDesign(): VaseDesign {
     baseThickness: 4,
     crossSection: "round",
     cornerRadius: 9,
-    bodyProfile: [
-      { id: "profile-bottom", normalizedHeight: 0, scale: DEFAULT_BODY_SCALE },
-      {
-        id: "profile-middle",
-        normalizedHeight: 0.5,
-        scale: DEFAULT_BODY_SCALE,
-      },
-      { id: "profile-top", normalizedHeight: 1, scale: DEFAULT_BODY_SCALE },
-    ],
+    bodyProfile,
+    profileSymmetry: "symmetric",
+    angularBodyProfiles: createAngularBodyProfiles(bodyProfile),
     customCrossSection: createCircularCrossSectionPoints(),
     rings: Array.from({ length: LOCAL_RING_COUNT }, (_, index) => ({
       normalizedHeight: index / (LOCAL_RING_COUNT - 1),
@@ -47,11 +51,13 @@ export function createDefaultVaseDesign(): VaseDesign {
       frequency: 8,
       depth: 0,
       direction: "vertical",
+      intensity: "defined",
     },
     rimStyle: "straight",
     baseStyle: "flat",
     color: "frostClear",
     material: "translucentPLA",
+    gradient: "none",
   });
 }
 

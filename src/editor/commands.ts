@@ -1,5 +1,12 @@
 import { createDefaultVaseDesign } from "@/domain/default-vase";
 import {
+  angularEditWeights,
+  createAngularBodyProfiles,
+  sampleAngularBodyProfile,
+  sampleAngularBodyProfileScale,
+  viewSideDirection,
+} from "@/domain/angular-profile";
+import {
   normalizeAngle,
   sampleBodyProfileScale,
 } from "@/domain/parametric-curves";
@@ -12,26 +19,54 @@ import {
   CUSTOM_CROSS_SECTION_MIN_POINTS,
   LOCAL_SECTOR_COUNT,
   type BodyProfilePoint,
+  type BodyProfileSide,
   type CrossSection,
   type CustomCrossSectionPoint,
   type VaseDesign,
 } from "@/domain/vase-design";
 
 export type EditorCommand =
-  | { type: "SET_MODE"; mode: VaseDesign["mode"] }
+  | {
+      type: "SET_MODE";
+      mode: VaseDesign["mode"];
+      mergeStrategy?: "average" | "left" | "right";
+      viewAzimuth?: number;
+    }
   | { type: "SET_CROSS_SECTION_PRESET"; crossSection: CrossSection }
   // Kept as a compatibility alias for Phase 2 input adapters.
   | { type: "SET_CROSS_SECTION"; crossSection: CrossSection }
   | { type: "SET_CORNER_RADIUS"; cornerRadius: number }
-  | { type: "ADD_BODY_PROFILE_POINT"; point: BodyProfilePoint }
+  | {
+      type: "SET_PROFILE_SYMMETRY";
+      symmetry: VaseDesign["profileSymmetry"];
+      mergeStrategy?: "average" | "left" | "right";
+      viewAzimuth?: number;
+    }
+  | {
+      type: "ADD_BODY_PROFILE_POINT";
+      point: BodyProfilePoint;
+      side?: BodyProfileSide;
+      directionAngle?: number;
+    }
   | {
       type: "MOVE_BODY_PROFILE_POINT";
       pointId: string;
       normalizedHeight?: number;
       scale?: number;
+      side?: BodyProfileSide;
+      directionAngle?: number;
     }
-  | { type: "DELETE_BODY_PROFILE_POINT"; pointId: string }
-  | { type: "RESET_BODY_PROFILE" }
+  | {
+      type: "DELETE_BODY_PROFILE_POINT";
+      pointId: string;
+      side?: BodyProfileSide;
+      directionAngle?: number;
+    }
+  | {
+      type: "RESET_BODY_PROFILE";
+      side?: BodyProfileSide;
+      directionAngle?: number;
+    }
   | { type: "ADD_CROSS_SECTION_POINT"; point: CustomCrossSectionPoint }
   | {
       type: "MOVE_CROSS_SECTION_POINT";
@@ -71,7 +106,14 @@ export type EditorCommand =
       radialDelta: number;
       verticalFalloff?: number;
       angularFalloff?: number;
+      response?: "normal" | "strong";
     }
+  | {
+      type: "REMOVE_LOCAL_DETAIL";
+      ringIndex: number;
+      sectorIndex: number;
+    }
+  | { type: "RESET_LOCAL_DETAILS" }
   | {
       type: "SET_TWIST";
       amount?: number;
@@ -92,6 +134,7 @@ export type EditorCommand =
   | { type: "SET_BASE_STYLE"; baseStyle: VaseDesign["baseStyle"] }
   | { type: "SET_COLOR"; color: VaseDesign["color"] }
   | { type: "SET_MATERIAL"; material: VaseDesign["material"] }
+  | { type: "SET_GRADIENT"; gradient: VaseDesign["gradient"] }
   | { type: "RESET_DESIGN" }
   | { type: "UNDO" }
   | { type: "REDO" };
@@ -110,6 +153,37 @@ const clamp = (value: number, minimum: number, maximum: number): number =>
 
 function blend(current: number, target: number, weight: number): number {
   return current + (target - current) * weight;
+}
+
+function cloneProfile(profile: BodyProfilePoint[]): BodyProfilePoint[] {
+  return structuredClone(profile);
+}
+
+function mergeProfiles(
+  design: VaseDesign,
+  strategy: "average" | "left" | "right",
+  viewAzimuth = Math.PI / 2,
+): BodyProfilePoint[] {
+  const left = sampleAngularBodyProfile(
+    design.angularBodyProfiles,
+    viewSideDirection(viewAzimuth, "left"),
+  );
+  const right = sampleAngularBodyProfile(
+    design.angularBodyProfiles,
+    viewSideDirection(viewAzimuth, "right"),
+  );
+  if (strategy === "left") return cloneProfile(left);
+  if (strategy === "right") return cloneProfile(right);
+  return left.map((point, index) => ({
+    ...point,
+    id:
+      index === 0
+        ? "profile-bottom"
+        : index === left.length - 1
+          ? "profile-top"
+          : `profile-merged-${index}`,
+    scale: (point.scale + right[index].scale) / 2,
+  }));
 }
 
 export function ringWeight(
@@ -141,6 +215,9 @@ function angularWeight(
 function withMaximumWidth(design: VaseDesign): VaseDesign {
   const profileMaximum = Math.max(
     ...design.bodyProfile.map((point) => point.scale),
+    ...design.angularBodyProfiles.flatMap((angularProfile) =>
+      angularProfile.profile.map((point) => point.scale),
+    ),
   );
   const sectionMaximum =
     design.crossSection === "custom"
@@ -153,13 +230,17 @@ function withMaximumWidth(design: VaseDesign): VaseDesign {
     ),
   );
   const taperMaximum = Math.max(1, 1 + design.taper.amount);
+  const patternMaximum =
+    design.surface.depth *
+    { subtle: 0.55, defined: 1, bold: 1.9 }[design.surface.intensity] *
+    (design.surface.pattern === "wideRibs" ? 1.35 : 1.15);
   const maximum = Math.min(
     300,
     Math.max(
       30,
       (profileMaximum * sectionMaximum * taperMaximum +
         localMaximum +
-        design.surface.depth) *
+        patternMaximum) *
         2,
     ),
   );
@@ -179,10 +260,20 @@ function replaceCrossSection(
 function addBodyProfilePoint(
   design: VaseDesign,
   requested: BodyProfilePoint,
+  side: BodyProfileSide = "shared",
+  directionAngle?: number,
 ): VaseDesign {
+  const angular = design.profileSymmetry === "independent" && side !== "shared";
+  if (design.profileSymmetry === "independent" && !angular) return design;
+  const direction =
+    directionAngle ??
+    viewSideDirection(Math.PI / 2, side === "left" ? "left" : "right");
+  const profile = angular
+    ? sampleAngularBodyProfile(design.angularBodyProfiles, direction)
+    : design.bodyProfile;
   if (
-    design.bodyProfile.length >= BODY_PROFILE_MAX_POINTS ||
-    design.bodyProfile.some((point) => point.id === requested.id)
+    profile.length >= BODY_PROFILE_MAX_POINTS ||
+    profile.some((point) => point.id === requested.id)
   ) {
     return design;
   }
@@ -192,7 +283,7 @@ function addBodyProfilePoint(
     1 - PROFILE_HEIGHT_GAP,
   );
   if (
-    design.bodyProfile.some(
+    profile.some(
       (point) =>
         Math.abs(point.normalizedHeight - normalizedHeight) <
         PROFILE_HEIGHT_GAP,
@@ -206,32 +297,70 @@ function addBodyProfilePoint(
     normalizedHeight,
     scale: clamp(requested.scale, minimumScale, 125),
   };
-  return withMaximumWidth({
-    ...design,
-    bodyProfile: [...design.bodyProfile, point].sort(
-      (a, b) => a.normalizedHeight - b.normalizedHeight,
-    ),
-  });
+  if (!angular) {
+    return withMaximumWidth({
+      ...design,
+      bodyProfile: [...profile, point].sort(
+        (a, b) => a.normalizedHeight - b.normalizedHeight,
+      ),
+    });
+  }
+  const weights = angularEditWeights(design.angularBodyProfiles, direction);
+  const currentTarget = sampleAngularBodyProfileScale(
+    design.angularBodyProfiles,
+    normalizedHeight,
+    direction,
+  );
+  const angularBodyProfiles = design.angularBodyProfiles.map(
+    (angularProfile, index) => {
+      const existingScale = sampleBodyProfileScale(
+        angularProfile.profile,
+        normalizedHeight,
+      );
+      return {
+        ...angularProfile,
+        profile: [
+          ...angularProfile.profile,
+          {
+            ...point,
+            scale: clamp(
+              existingScale + (point.scale - currentTarget) * weights[index],
+              minimumScale,
+              125,
+            ),
+          },
+        ].sort(
+          (first, second) => first.normalizedHeight - second.normalizedHeight,
+        ),
+      };
+    },
+  );
+  return withMaximumWidth({ ...design, angularBodyProfiles });
 }
 
 function moveBodyProfilePoint(
   design: VaseDesign,
   command: Extract<DesignCommand, { type: "MOVE_BODY_PROFILE_POINT" }>,
 ): VaseDesign {
-  const index = design.bodyProfile.findIndex(
-    (point) => point.id === command.pointId,
-  );
+  const side = command.side ?? "shared";
+  const angular = design.profileSymmetry === "independent" && side !== "shared";
+  if (design.profileSymmetry === "independent" && !angular) return design;
+  const direction =
+    command.directionAngle ??
+    viewSideDirection(Math.PI / 2, side === "left" ? "left" : "right");
+  const profile = angular
+    ? sampleAngularBodyProfile(design.angularBodyProfiles, direction)
+    : design.bodyProfile;
+  const index = profile.findIndex((point) => point.id === command.pointId);
   if (index < 0) return design;
-  const current = design.bodyProfile[index];
-  const isEndpoint = index === 0 || index === design.bodyProfile.length - 1;
+  const current = profile[index];
+  const isEndpoint = index === 0 || index === profile.length - 1;
   const lower =
-    index === 0
-      ? 0
-      : design.bodyProfile[index - 1].normalizedHeight + PROFILE_HEIGHT_GAP;
+    index === 0 ? 0 : profile[index - 1].normalizedHeight + PROFILE_HEIGHT_GAP;
   const upper =
-    index === design.bodyProfile.length - 1
+    index === profile.length - 1
       ? 1
-      : design.bodyProfile[index + 1].normalizedHeight - PROFILE_HEIGHT_GAP;
+      : profile[index + 1].normalizedHeight - PROFILE_HEIGHT_GAP;
   const minimumScale = Math.max(10, design.wallThickness + 6);
   const next = {
     ...current,
@@ -250,23 +379,84 @@ function moveBodyProfilePoint(
   ) {
     return design;
   }
-  const bodyProfile = design.bodyProfile.map((point, pointIndex) =>
-    pointIndex === index ? next : point,
+  if (!angular) {
+    const bodyProfile = profile.map((point, pointIndex) =>
+      pointIndex === index ? next : point,
+    );
+    return withMaximumWidth({ ...design, bodyProfile });
+  }
+  const weights = angularEditWeights(design.angularBodyProfiles, direction);
+  const currentTargetAtNextHeight = sampleAngularBodyProfileScale(
+    design.angularBodyProfiles,
+    next.normalizedHeight,
+    direction,
   );
-  return withMaximumWidth({ ...design, bodyProfile });
+  const requestedTarget = clamp(
+    command.scale ?? currentTargetAtNextHeight,
+    minimumScale,
+    125,
+  );
+  const angularBodyProfiles = design.angularBodyProfiles.map(
+    (angularProfile, angleIndex) => ({
+      ...angularProfile,
+      profile: angularProfile.profile.map((point, pointIndex) =>
+        pointIndex === index
+          ? {
+              ...point,
+              normalizedHeight: next.normalizedHeight,
+              scale: clamp(
+                sampleBodyProfileScale(
+                  angularProfile.profile,
+                  next.normalizedHeight,
+                ) +
+                  (requestedTarget - currentTargetAtNextHeight) *
+                    weights[angleIndex],
+                minimumScale,
+                125,
+              ),
+            }
+          : point,
+      ),
+    }),
+  );
+  return withMaximumWidth({ ...design, angularBodyProfiles });
 }
 
 function deleteBodyProfilePoint(
   design: VaseDesign,
   pointId: string,
+  side: BodyProfileSide = "shared",
+  directionAngle?: number,
 ): VaseDesign {
-  if (design.bodyProfile.length <= BODY_PROFILE_MIN_POINTS) return design;
-  const index = design.bodyProfile.findIndex((point) => point.id === pointId);
-  if (index <= 0 || index === design.bodyProfile.length - 1) return design;
-  return withMaximumWidth({
-    ...design,
-    bodyProfile: design.bodyProfile.filter((point) => point.id !== pointId),
-  });
+  const angular = design.profileSymmetry === "independent" && side !== "shared";
+  if (design.profileSymmetry === "independent" && !angular) return design;
+  const direction =
+    directionAngle ??
+    viewSideDirection(Math.PI / 2, side === "left" ? "left" : "right");
+  const profile = angular
+    ? sampleAngularBodyProfile(design.angularBodyProfiles, direction)
+    : design.bodyProfile;
+  if (profile.length <= BODY_PROFILE_MIN_POINTS) return design;
+  const index = profile.findIndex((point) => point.id === pointId);
+  if (index <= 0 || index === profile.length - 1) return design;
+  return withMaximumWidth(
+    angular
+      ? {
+          ...design,
+          angularBodyProfiles: design.angularBodyProfiles.map(
+            (angularProfile) => ({
+              ...angularProfile,
+              profile: angularProfile.profile.filter(
+                (point) => point.id !== pointId,
+              ),
+            }),
+          ),
+        }
+      : {
+          ...design,
+          bodyProfile: profile.filter((point) => point.id !== pointId),
+        },
+  );
 }
 
 function unwrapAngleNear(angle: number, reference: number): number {
@@ -362,9 +552,21 @@ export function applyDesignCommand(
     case "SET_MODE":
       if (command.mode === design.mode) return design;
       if (command.mode === "freeform") return { ...design, mode: "freeform" };
+      if (design.profileSymmetry === "independent" && !command.mergeStrategy) {
+        return design;
+      }
       return withMaximumWidth({
         ...design,
         mode: "wheel",
+        profileSymmetry: "symmetric",
+        bodyProfile:
+          design.profileSymmetry === "independent"
+            ? mergeProfiles(
+                design,
+                command.mergeStrategy ?? "average",
+                command.viewAzimuth,
+              )
+            : design.bodyProfile,
         crossSection: "round",
         twist: { ...design.twist, amount: 0 },
         rings: design.rings.map((ring) => {
@@ -391,20 +593,90 @@ export function applyDesignCommand(
       }
       return { ...design, cornerRadius: clamp(command.cornerRadius, 3, 24) };
 
+    case "SET_PROFILE_SYMMETRY": {
+      if (
+        design.mode === "wheel" ||
+        command.symmetry === design.profileSymmetry
+      ) {
+        return design;
+      }
+      if (command.symmetry === "independent") {
+        return {
+          ...design,
+          profileSymmetry: "independent",
+          angularBodyProfiles: createAngularBodyProfiles(design.bodyProfile),
+        };
+      }
+      if (!command.mergeStrategy) return design;
+      const bodyProfile = mergeProfiles(
+        design,
+        command.mergeStrategy,
+        command.viewAzimuth,
+      );
+      return withMaximumWidth({
+        ...design,
+        profileSymmetry: "symmetric",
+        bodyProfile,
+        angularBodyProfiles: createAngularBodyProfiles(bodyProfile),
+      });
+    }
+
     case "ADD_BODY_PROFILE_POINT":
-      return addBodyProfilePoint(design, command.point);
+      if (
+        design.profileSymmetry === "symmetric" &&
+        command.side &&
+        command.side !== "shared"
+      ) {
+        return design;
+      }
+      return addBodyProfilePoint(
+        design,
+        command.point,
+        command.side,
+        command.directionAngle,
+      );
 
     case "MOVE_BODY_PROFILE_POINT":
       return moveBodyProfilePoint(design, command);
 
     case "DELETE_BODY_PROFILE_POINT":
-      return deleteBodyProfilePoint(design, command.pointId);
+      return deleteBodyProfilePoint(
+        design,
+        command.pointId,
+        command.side,
+        command.directionAngle,
+      );
 
-    case "RESET_BODY_PROFILE":
+    case "RESET_BODY_PROFILE": {
+      const side = command.side ?? "shared";
+      const neutral = cloneProfile(createDefaultVaseDesign().bodyProfile);
+      if (design.profileSymmetry === "independent" && side !== "shared") {
+        let next = design;
+        const direction =
+          command.directionAngle ??
+          viewSideDirection(Math.PI / 2, side === "left" ? "left" : "right");
+        const activeProfile = sampleAngularBodyProfile(
+          next.angularBodyProfiles,
+          direction,
+        );
+        for (const active of activeProfile) {
+          next = moveBodyProfilePoint(next, {
+            type: "MOVE_BODY_PROFILE_POINT",
+            pointId: active.id,
+            side,
+            directionAngle: direction,
+            scale: sampleBodyProfileScale(neutral, active.normalizedHeight),
+          });
+        }
+        return withMaximumWidth(next);
+      }
+      if (design.profileSymmetry === "independent") return design;
       return withMaximumWidth({
         ...design,
-        bodyProfile: createDefaultVaseDesign().bodyProfile,
+        bodyProfile: neutral,
+        angularBodyProfiles: createAngularBodyProfiles(neutral),
       });
+    }
 
     case "ADD_CROSS_SECTION_POINT":
       if (design.mode === "wheel") return design;
@@ -541,7 +813,13 @@ export function applyDesignCommand(
         ((Math.round(command.sectorIndex) % LOCAL_SECTOR_COUNT) +
           LOCAL_SECTOR_COUNT) %
         LOCAL_SECTOR_COUNT;
-      const delta = clamp(command.radialDelta, -6, 6);
+      const response =
+        command.response === "strong"
+          ? 3.1
+          : command.response === "normal"
+            ? 2.35
+            : 1;
+      const delta = clamp(command.radialDelta * response, -14, 14);
       if (Math.abs(delta) < 0.0001) return design;
       const rings = design.rings.map((ring, ringIndex) => {
         const vertical = ringWeight(
@@ -550,14 +828,25 @@ export function applyDesignCommand(
           clamp(command.verticalFalloff ?? 0.35, 0, 1),
         );
         if (vertical === 0) return ring;
-        const bodyScale = sampleBodyProfileScale(
-          design.bodyProfile,
-          ring.normalizedHeight,
+        const bodyScale =
+          design.profileSymmetry === "independent"
+            ? Math.min(
+                ...design.angularBodyProfiles.map((angularProfile) =>
+                  sampleBodyProfileScale(
+                    angularProfile.profile,
+                    ring.normalizedHeight,
+                  ),
+                ),
+              )
+            : sampleBodyProfileScale(design.bodyProfile, ring.normalizedHeight);
+        const endpointProtection = Math.sin(Math.PI * ring.normalizedHeight);
+        const minimumOffset = -Math.max(
+          0,
+          Math.min(12, bodyScale * 0.22, bodyScale - design.wallThickness - 6) *
+            endpointProtection,
         );
-        const minimumOffset = -Math.min(
-          10,
-          bodyScale - design.wallThickness - 6,
-        );
+        const maximumOffset =
+          Math.min(16, bodyScale * 0.28) * endpointProtection;
         return {
           ...ring,
           localOffsets: ring.localOffsets.map((offset, sectorIndex) => {
@@ -571,7 +860,7 @@ export function applyDesignCommand(
               radialOffset: clamp(
                 offset.radialOffset + delta * vertical * angular,
                 minimumOffset,
-                12,
+                maximumOffset,
               ),
             };
           }),
@@ -579,6 +868,41 @@ export function applyDesignCommand(
       });
       return withMaximumWidth({ ...design, rings });
     }
+
+    case "REMOVE_LOCAL_DETAIL": {
+      if (design.mode === "wheel" || !design.rings[command.ringIndex]) {
+        return design;
+      }
+      const sector =
+        ((Math.round(command.sectorIndex) % LOCAL_SECTOR_COUNT) +
+          LOCAL_SECTOR_COUNT) %
+        LOCAL_SECTOR_COUNT;
+      return {
+        ...design,
+        rings: design.rings.map((ring, ringIndex) =>
+          ringIndex !== command.ringIndex
+            ? ring
+            : {
+                ...ring,
+                localOffsets: ring.localOffsets.map((offset, sectorIndex) =>
+                  sectorIndex === sector
+                    ? { ...offset, radialOffset: 0 }
+                    : offset,
+                ),
+              },
+        ),
+      };
+    }
+
+    case "RESET_LOCAL_DETAILS":
+      if (design.mode === "wheel") return design;
+      return {
+        ...design,
+        rings: design.rings.map((ring) => ({
+          ...ring,
+          localOffsets: createLocalOffsets(),
+        })),
+      };
 
     case "SET_TWIST":
       if (design.mode === "wheel") return design;
@@ -624,7 +948,7 @@ export function applyDesignCommand(
         command.surface.pattern &&
         command.surface.pattern !== "none" &&
         design.surface.depth === 0
-          ? 1.2
+          ? 1.8
           : design.surface.depth;
       return withMaximumWidth({
         ...design,
@@ -635,7 +959,7 @@ export function applyDesignCommand(
           frequency: Math.round(
             clamp(command.surface.frequency ?? defaultFrequency, 2, 32),
           ),
-          depth: clamp(command.surface.depth ?? defaultDepth, 0, 2.4),
+          depth: clamp(command.surface.depth ?? defaultDepth, 0, 4),
         },
       });
     }
@@ -651,6 +975,9 @@ export function applyDesignCommand(
 
     case "SET_MATERIAL":
       return { ...design, material: command.material };
+
+    case "SET_GRADIENT":
+      return { ...design, gradient: command.gradient };
 
     case "RESET_DESIGN":
       return createDefaultVaseDesign();

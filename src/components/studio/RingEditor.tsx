@@ -1,7 +1,9 @@
 import type { VaseDesign } from "@/domain/vase-design";
 import type { EditorCommand } from "@/editor/commands";
-import { RangeControl } from "./ControlPrimitives";
-import type { ShapeTool } from "./StepPanel";
+import { RangeControl, SegmentedControl } from "./ControlPrimitives";
+
+export type DetailSize = "small" | "medium" | "large";
+export type DetailResponse = "normal" | "strong";
 
 interface RingEditorProps {
   design: VaseDesign;
@@ -9,9 +11,11 @@ interface RingEditorProps {
   selectedSector: number;
   falloff: number;
   angularFalloff: number;
-  shapeTool: ShapeTool;
+  detailSize: DetailSize;
+  response: DetailResponse;
   emit: (command: EditorCommand) => void;
-  onSelectRing: (ring: number) => void;
+  onDetailSizeChange: (size: DetailSize) => void;
+  onResponseChange: (response: DetailResponse) => void;
   onFalloffChange: (falloff: number) => void;
   onAngularFalloffChange: (falloff: number) => void;
 }
@@ -22,145 +26,120 @@ export function RingEditor({
   selectedSector,
   falloff,
   angularFalloff,
-  shapeTool,
+  detailSize,
+  response,
   emit,
-  onSelectRing,
+  onDetailSizeChange,
+  onResponseChange,
   onFalloffChange,
   onAngularFalloffChange,
 }: RingEditorProps) {
   const ring = design.rings[selectedRing];
   const height = Math.round(ring.normalizedHeight * design.height);
   const localOffset = ring.localOffsets[selectedSector]?.radialOffset ?? 0;
-  const emitRadius = (axis: "x" | "y", value: number) => {
-    emit({
-      type: "SET_RING_RADII",
-      ringIndex: selectedRing,
-      ...(axis === "x" ? { radiusX: value } : { radiusY: value }),
-      falloff,
-    });
-  };
-  const emitLocalTarget = (value: number) => {
-    emit({
-      type: "APPLY_LOCAL_OFFSET",
-      ringIndex: selectedRing,
-      sectorIndex: selectedSector,
-      radialDelta: value - localOffset,
-      verticalFalloff: falloff,
-      angularFalloff,
-    });
-  };
-
-  if (shapeTool === "orbit") {
-    return (
-      <section className="ring-editor orbit-editor" aria-label="Orbit controls">
-        <div className="ring-editor-copy">
-          <p className="ring-eyebrow">Camera mode</p>
-          <h2>Inspect the form</h2>
-          <p>
-            Drag to orbit. Scroll to zoom. Camera movement cannot edit geometry.
-          </p>
-        </div>
-        <div className="orbit-hint">ORBIT ONLY · SHAPING PAUSED</div>
-      </section>
-    );
-  }
-
-  if (shapeTool === "profile") return null;
-
-  const currentSide = design.mode === "freeform" && shapeTool === "point";
+  const responseScale = response === "strong" ? 3.1 : 2.35;
 
   return (
     <section
-      className="ring-editor"
-      aria-label="Selected height controls"
+      className="ring-editor local-detail-editor"
+      aria-label="Local Detail controls"
       data-testid="shape-editor"
     >
       <div className="ring-editor-copy">
-        <p className="ring-eyebrow">Local detail region {selectedRing + 1}</p>
-        <h2>Shape at {(height / 10).toFixed(1)} cm</h2>
+        <p className="ring-eyebrow">
+          Local Detail · {(height / 10).toFixed(1)} cm
+        </p>
+        <h2>Drag the surface directly</h2>
         <p>
-          {`Sector ${selectedSector + 1} of 16 · drag in the viewport or use Local depth.`}
+          Sector {selectedSector + 1} of 16 · pull outward or push inward. Safe
+          limits protect the base, rim, and inner wall.
         </p>
       </div>
 
-      <RangeControl
-        label="Selected height"
-        max={design.rings.length - 1}
-        min={0}
-        onChange={onSelectRing}
-        step={1}
-        testId="selected-ring-control"
-        value={selectedRing}
+      <SegmentedControl
+        label="Detail Size"
+        options={[
+          { value: "small", label: "Small" },
+          { value: "medium", label: "Medium" },
+          { value: "large", label: "Large" },
+        ]}
+        value={detailSize}
+        onChange={onDetailSizeChange}
+        testIdPrefix="detail-size"
       />
-      <RangeControl
-        label="Vertical falloff"
-        max={1}
-        min={0}
-        onChange={onFalloffChange}
-        step={0.05}
-        testId="vertical-falloff"
-        value={falloff}
+      <SegmentedControl
+        label="Response"
+        options={[
+          { value: "normal", label: "Normal" },
+          { value: "strong", label: "Strong" },
+        ]}
+        value={response}
+        onChange={onResponseChange}
+        testIdPrefix="detail-response"
       />
-
-      {currentSide ? (
-        <>
-          <RangeControl
-            label="Angular falloff"
-            max={1}
-            min={0.15}
-            onChange={onAngularFalloffChange}
-            step={0.05}
-            testId="angular-falloff"
-            value={angularFalloff}
-          />
-          <RangeControl
-            label={
-              shapeTool === "point" ? "Local depth" : "Current side offset"
-            }
-            max={12}
-            min={-10}
-            onChange={emitLocalTarget}
-            step={0.5}
-            testId={shapeTool === "point" ? "point-depth" : "band-local-offset"}
-            unit=" mm"
-            value={localOffset}
-          />
-        </>
-      ) : design.mode === "wheel" ? (
-        <RangeControl
-          label="Band diameter"
-          max={160}
-          min={24}
-          onChange={(diameter) => emitRadius("x", diameter / 2)}
-          step={2}
-          testId="band-diameter"
-          unit=" mm"
-          value={ring.radiusX * 2}
-        />
-      ) : (
-        <>
-          <RangeControl
-            label="Radius X"
-            max={80}
-            min={12}
-            onChange={(value) => emitRadius("x", value)}
-            step={1}
-            testId="ring-radius-x"
-            unit=" mm"
-            value={ring.radiusX}
-          />
-          <RangeControl
-            label="Radius Y"
-            max={80}
-            min={12}
-            onChange={(value) => emitRadius("y", value)}
-            step={1}
-            testId="ring-radius-y"
-            unit=" mm"
-            value={ring.radiusY}
-          />
-        </>
-      )}
+      <div className="local-detail-actions">
+        <button
+          onClick={() =>
+            emit({
+              type: "REMOVE_LOCAL_DETAIL",
+              ringIndex: selectedRing,
+              sectorIndex: selectedSector,
+            })
+          }
+          type="button"
+        >
+          Remove Detail
+        </button>
+        <button
+          onClick={() => emit({ type: "RESET_LOCAL_DETAILS" })}
+          type="button"
+        >
+          Reset Local Details
+        </button>
+        <details className="local-detail-advanced">
+          <summary>Advanced</summary>
+          <div>
+            <RangeControl
+              label="Vertical falloff"
+              max={1}
+              min={0.1}
+              onChange={onFalloffChange}
+              step={0.05}
+              testId="vertical-falloff"
+              value={falloff}
+            />
+            <RangeControl
+              label="Angular falloff"
+              max={1}
+              min={0.1}
+              onChange={onAngularFalloffChange}
+              step={0.05}
+              testId="angular-falloff"
+              value={angularFalloff}
+            />
+            <RangeControl
+              label="Precise depth"
+              max={12}
+              min={-10}
+              onChange={(value) =>
+                emit({
+                  type: "APPLY_LOCAL_OFFSET",
+                  ringIndex: selectedRing,
+                  sectorIndex: selectedSector,
+                  radialDelta: (value - localOffset) / responseScale,
+                  verticalFalloff: falloff,
+                  angularFalloff,
+                  response,
+                })
+              }
+              step={0.5}
+              testId="point-depth"
+              unit=" mm"
+              value={localOffset}
+            />
+          </div>
+        </details>
+      </div>
     </section>
   );
 }

@@ -2,58 +2,103 @@ import {
   createAvailablePointId,
   sampleBodyProfileScale,
 } from "@/domain/parametric-curves";
+import { sampleAngularBodyProfileScale } from "@/domain/angular-profile";
 import {
   BODY_PROFILE_MAX_POINTS,
   BODY_PROFILE_MIN_POINTS,
+  type BodyProfileSide,
   type VaseDesign,
 } from "@/domain/vase-design";
 import type { EditorCommand } from "@/editor/commands";
+import { getViewSilhouetteSample } from "@/geometry/vase-mesh";
 import { RangeControl } from "./ControlPrimitives";
 
 export function BodyProfileEditor({
   design,
   selectedPointId,
+  profileSide,
+  cameraAzimuth,
+  disabled,
   emit,
   onSelectPoint,
 }: {
   design: VaseDesign;
   selectedPointId: string | null;
+  profileSide: BodyProfileSide;
+  cameraAzimuth: number;
+  disabled: boolean;
   emit: (command: EditorCommand) => void;
   onSelectPoint: (pointId: string | null) => void;
 }) {
+  const commandSide: BodyProfileSide =
+    design.profileSymmetry === "independent"
+      ? profileSide === "left"
+        ? "left"
+        : "right"
+      : "shared";
+  const activeSide = profileSide === "left" ? "left" : "right";
+  const profile =
+    design.profileSymmetry === "independent"
+      ? design.angularBodyProfiles[0].profile.map((point) => {
+          const direction = getViewSilhouetteSample(
+            design,
+            point.normalizedHeight,
+            cameraAzimuth,
+            activeSide,
+          ).angle;
+          return {
+            ...point,
+            scale: sampleAngularBodyProfileScale(
+              design.angularBodyProfiles,
+              point.normalizedHeight,
+              direction,
+            ),
+          };
+        })
+      : design.bodyProfile;
   const selectedIndex = Math.max(
     0,
-    design.bodyProfile.findIndex((point) => point.id === selectedPointId),
+    profile.findIndex((point) => point.id === selectedPointId),
   );
-  const selected = design.bodyProfile[selectedIndex];
-  const endpoint =
-    selectedIndex === 0 || selectedIndex === design.bodyProfile.length - 1;
+  const selected = profile[selectedIndex];
+  const endpoint = selectedIndex === 0 || selectedIndex === profile.length - 1;
+  const selectedDirection = getViewSilhouetteSample(
+    design,
+    selected.normalizedHeight,
+    cameraAzimuth,
+    activeSide,
+  ).angle;
 
   const addAtLargestGap = () => {
     let bestIndex = 0;
     let bestGap = -Infinity;
-    for (let index = 0; index < design.bodyProfile.length - 1; index += 1) {
+    for (let index = 0; index < profile.length - 1; index += 1) {
       const gap =
-        design.bodyProfile[index + 1].normalizedHeight -
-        design.bodyProfile[index].normalizedHeight;
+        profile[index + 1].normalizedHeight - profile[index].normalizedHeight;
       if (gap > bestGap) {
         bestGap = gap;
         bestIndex = index;
       }
     }
-    const normalizedHeight =
-      design.bodyProfile[bestIndex].normalizedHeight + bestGap / 2;
+    const normalizedHeight = profile[bestIndex].normalizedHeight + bestGap / 2;
     const id = createAvailablePointId(
       "profile",
-      design.bodyProfile.map((point) => point.id),
+      profile.map((point) => point.id),
     );
     emit({
       type: "ADD_BODY_PROFILE_POINT",
       point: {
         id,
         normalizedHeight,
-        scale: sampleBodyProfileScale(design.bodyProfile, normalizedHeight),
+        scale: sampleBodyProfileScale(profile, normalizedHeight),
       },
+      side: commandSide,
+      directionAngle: getViewSilhouetteSample(
+        design,
+        normalizedHeight,
+        cameraAzimuth,
+        activeSide,
+      ).angle,
     });
     onSelectPoint(id);
   };
@@ -75,7 +120,7 @@ export function BodyProfileEditor({
       <div className="body-profile-actions">
         <button
           data-testid="add-body-profile-point"
-          disabled={design.bodyProfile.length >= BODY_PROFILE_MAX_POINTS}
+          disabled={disabled || profile.length >= BODY_PROFILE_MAX_POINTS}
           onClick={addAtLargestGap}
           type="button"
         >
@@ -84,12 +129,14 @@ export function BodyProfileEditor({
         <button
           data-testid="delete-body-profile-point"
           disabled={
-            endpoint || design.bodyProfile.length <= BODY_PROFILE_MIN_POINTS
+            disabled || endpoint || profile.length <= BODY_PROFILE_MIN_POINTS
           }
           onClick={() =>
             emit({
               type: "DELETE_BODY_PROFILE_POINT",
               pointId: selected.id,
+              side: commandSide,
+              directionAngle: selectedDirection,
             })
           }
           type="button"
@@ -98,9 +145,17 @@ export function BodyProfileEditor({
         </button>
         <button
           data-testid="reset-body-profile"
+          disabled={disabled}
           onClick={() => {
-            emit({ type: "RESET_BODY_PROFILE" });
-            onSelectPoint("profile-middle");
+            emit({
+              type: "RESET_BODY_PROFILE",
+              side: commandSide,
+              directionAngle: selectedDirection,
+            });
+            onSelectPoint(
+              profile.find((point) => point.id === "profile-middle")?.id ??
+                profile[Math.floor(profile.length / 2)].id,
+            );
           }}
           type="button"
         >
@@ -108,6 +163,7 @@ export function BodyProfileEditor({
         </button>
       </div>
       <RangeControl
+        disabled={disabled}
         label="Selected width"
         max={125}
         min={10}
@@ -116,6 +172,8 @@ export function BodyProfileEditor({
             type: "MOVE_BODY_PROFILE_POINT",
             pointId: selected.id,
             scale,
+            side: commandSide,
+            directionAngle: selectedDirection,
           })
         }
         step={1}
@@ -124,7 +182,7 @@ export function BodyProfileEditor({
         value={selected.scale}
       />
       <RangeControl
-        disabled={endpoint}
+        disabled={disabled || endpoint}
         label="Selected height"
         max={1}
         min={0}
@@ -133,6 +191,8 @@ export function BodyProfileEditor({
             type: "MOVE_BODY_PROFILE_POINT",
             pointId: selected.id,
             normalizedHeight,
+            side: commandSide,
+            directionAngle: selectedDirection,
           })
         }
         step={0.01}

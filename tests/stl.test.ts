@@ -56,4 +56,30 @@ describe("STL export", () => {
       meshToAsciiStl(generateVaseMesh(detailed, options)),
     );
   });
+
+  it("exports distinct printable geometry for every pattern intensity", () => {
+    const design = applyDesignCommand(createDefaultVaseDesign(), {
+      type: "SET_MODE",
+      mode: "freeform",
+    });
+    const stls = (["subtle", "defined", "bold"] as const).map((intensity) => {
+      const patterned = applyDesignCommand(design, {
+        type: "SET_SURFACE",
+        surface: {
+          pattern: "wideRibs",
+          depth: 1.8,
+          frequency: 8,
+          direction: "vertical",
+          intensity,
+        },
+      });
+      return meshToAsciiStl(
+        generateVaseMesh(patterned, {
+          radialSegments: 24,
+          heightSegments: 16,
+        }),
+      );
+    });
+    expect(new Set(stls).size).toBe(3);
+  });
 });

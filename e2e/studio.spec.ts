@@ -1,9 +1,9 @@
 import { expect, test } from "@playwright/test";
 
 async function openFreshStudio(page: import("@playwright/test").Page) {
-  await page.goto("/studio");
+  await page.goto("/studio", { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
-  await page.reload();
+  await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.getByTestId("studio-app")).toHaveAttribute(
     "data-ready",
     "true",
@@ -13,7 +13,7 @@ async function openFreshStudio(page: import("@playwright/test").Page) {
 
 async function savedDesign(page: import("@playwright/test").Page) {
   return page.evaluate(() => {
-    const saved = localStorage.getItem("handformed:vase-design:v3");
+    const saved = localStorage.getItem("handformed:vase-design:v5");
     return saved ? JSON.parse(saved) : null;
   });
 }
@@ -211,29 +211,29 @@ test("Phase 2 saves migrate and invalid saves show a friendly fallback", async (
   await page.getByTestId("cross-section-oval").click();
   await page.evaluate(() => {
     const current = JSON.parse(
-      localStorage.getItem("handformed:vase-design:v3")!,
+      localStorage.getItem("handformed:vase-design:v5")!,
     );
     const legacy = { ...current };
     delete legacy.bodyProfile;
     delete legacy.customCrossSection;
     legacy.schemaVersion = 2;
     localStorage.setItem("handformed:vase-design:v2", JSON.stringify(legacy));
-    localStorage.removeItem("handformed:vase-design:v3");
+    localStorage.removeItem("handformed:vase-design:v5");
   });
-  await page.reload();
+  await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.getByTestId("persistence-notice")).toContainText(
     "upgraded",
   );
-  expect((await savedDesign(page)).schemaVersion).toBe(3);
+  expect((await savedDesign(page)).schemaVersion).toBe(5);
   expect((await savedDesign(page)).crossSection).toBe("oval");
 
   await page.evaluate(() => {
     localStorage.setItem(
-      "handformed:vase-design:v3",
-      JSON.stringify({ schemaVersion: 3, bodyProfile: "invalid" }),
+      "handformed:vase-design:v5",
+      JSON.stringify({ schemaVersion: 5, bodyProfile: "invalid" }),
     );
   });
-  await page.reload();
+  await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.getByTestId("persistence-notice")).toContainText(
     "could not open",
   );
@@ -243,9 +243,10 @@ test("Phase 2 saves migrate and invalid saves show a friendly fallback", async (
   );
 });
 
-test("Transform, Surface, Finish, Review, and STL export remain functional", async ({
+test("Transform, Surface, Finish, and protected Review purchasing remain functional", async ({
   page,
 }) => {
+  test.setTimeout(120_000);
   await openFreshStudio(page);
   await page.getByTestId("mode-freeform").click();
   await page.getByTestId("cross-section-custom").click();
@@ -268,7 +269,7 @@ test("Transform, Surface, Finish, Review, and STL export remain functional", asy
   await page.getByTestId("geometry-style-faceted").click();
   await page.getByTestId("surface-pattern-wideRibs").click();
   await page.getByTestId("pattern-frequency").fill("10");
-  await page.getByTestId("pattern-depth").fill("1.6");
+  await page.getByTestId("pattern-intensity-bold").click();
   await page.getByTestId("pattern-direction-spiral").click();
   await expect(page.getByTestId("pattern-controls")).toBeVisible();
 
@@ -276,6 +277,7 @@ test("Transform, Surface, Finish, Review, and STL export remain functional", asy
   await page.getByTestId("rim-style-flared").click();
   await page.getByTestId("base-style-footed").click();
   await page.getByTestId("color-iceBlue").click();
+  await page.getByTestId("material-silkPLA").click();
   await expect(page.getByTestId("material-translucentPLA")).toContainText(
     "Translucent PLA",
   );
@@ -284,9 +286,388 @@ test("Transform, Surface, Finish, Review, and STL export remain functional", asy
   await expect(page.getByTestId("panel-review")).toContainText(
     "Your finished form",
   );
-  const downloadPromise = page.waitForEvent("download");
-  await page.getByTestId("review-export").click();
-  const download = await downloadPromise;
-  expect(download.suggestedFilename()).toMatch(/handformed-20cm-custom\.stl/);
-  expect((await savedDesign(page)).schemaVersion).toBe(3);
+  await expect(page.getByTestId("buy-stl")).toBeEnabled();
+  await expect(page.getByTestId("commerce-setup")).toBeVisible();
+  await page.getByRole("button", { name: "Order a Physical Vase" }).click();
+  await expect(page.getByLabel("Customer name")).toBeVisible();
+  await expect(page.getByText("Setup required").first()).toBeVisible();
+  await page.getByTestId("buy-stl").click();
+  await expect(page.getByLabel("Delivery email")).toBeVisible();
+  await expect(page.getByText(/Missing:/).last()).toBeVisible();
+  expect((await savedDesign(page)).schemaVersion).toBe(5);
+});
+
+test("Independent Sides and the separate View toolbar preserve modeling state", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await expect(page.getByTestId("view-orbit")).toBeVisible();
+  await page.getByTestId("mode-freeform").click();
+  await page.getByTestId("next-step").click();
+  await page.getByTestId("profile-symmetry-independent").click();
+  await page.getByTestId("profile-side-left").click();
+  await page.getByTestId("body-profile-scale").fill("70");
+  const independent = await savedDesign(page);
+  expect(independent.angularBodyProfiles[16].profile[1].scale).toBe(70);
+  expect(independent.angularBodyProfiles[0].profile[1].scale).toBe(50);
+
+  await page.getByTestId("view-orbit").click();
+  await expect(page.getByTestId("view-orbit")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByTestId("body-profile-overlay")).toHaveCount(0);
+  await expect(page.getByTestId("vase-viewport")).toHaveAttribute(
+    "data-interaction-mode",
+    "orbit",
+  );
+  await expect(page.getByTestId("vase-viewport")).toHaveAttribute(
+    "data-orbit-controls-enabled",
+    "true",
+  );
+  const orbitOverlay = page.getByTestId("orbit-edit-overlay");
+  await expect(orbitOverlay).toContainText("ORBIT MODE");
+  const canvas = page.locator("canvas");
+  const bounds = await canvas.boundingBox();
+  const overlayBounds = await orbitOverlay.boundingBox();
+  expect(bounds).not.toBeNull();
+  expect(overlayBounds).not.toBeNull();
+  const beforeOrbitAzimuth = await page
+    .getByTestId("vase-viewport")
+    .getAttribute("data-camera-azimuth");
+  await page.mouse.move(overlayBounds!.x + 20, overlayBounds!.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(overlayBounds!.x + 110, overlayBounds!.y + 20, {
+    steps: 6,
+  });
+  await page.mouse.up();
+  await expect
+    .poll(() =>
+      page.getByTestId("vase-viewport").getAttribute("data-camera-azimuth"),
+    )
+    .not.toBe(beforeOrbitAzimuth);
+  const beforeZoom = await page
+    .getByTestId("vase-viewport")
+    .getAttribute("data-camera-zoom");
+  await page.mouse.move(bounds!.x + 24, bounds!.y + bounds!.height - 24);
+  await page.mouse.wheel(0, -220);
+  await expect
+    .poll(() =>
+      page.getByTestId("vase-viewport").getAttribute("data-camera-zoom"),
+    )
+    .not.toBe(beforeZoom);
+  expect(await savedDesign(page)).toEqual(independent);
+  const orbitedAzimuth = await page
+    .getByTestId("vase-viewport")
+    .getAttribute("data-camera-azimuth");
+  await page.getByTestId("edit-this-view").click();
+  await expect(page.getByTestId("body-profile-overlay")).toBeVisible();
+  await expect(page.getByTestId("orbit-edit-overlay")).toHaveCount(0);
+  await expect(page.getByTestId("shape-tool-profile")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByTestId("vase-viewport")).toHaveAttribute(
+    "data-interaction-mode",
+    "edit",
+  );
+  await expect(page.getByTestId("vase-viewport")).toHaveAttribute(
+    "data-orbit-controls-enabled",
+    "false",
+  );
+  await expect(page.getByTestId("vase-viewport")).toHaveAttribute(
+    "data-profile-azimuth",
+    orbitedAzimuth!,
+  );
+
+  await page.getByTestId("view-orbit").click();
+  await page.getByRole("button", { name: "Front & Edit" }).click();
+  await expect(page.getByTestId("vase-viewport")).toHaveAttribute(
+    "data-profile-azimuth",
+    "1.5708",
+  );
+
+  await page.getByTestId("view-orbit").click();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("body-profile-overlay")).toBeVisible();
+
+  await page.keyboard.down("Space");
+  await expect(page.getByTestId("body-profile-overlay")).toHaveCount(0);
+  await expect(page.getByTestId("orbit-edit-overlay")).toBeVisible();
+  await expect(page.getByTestId("vase-viewport")).toHaveAttribute(
+    "data-orbit-controls-enabled",
+    "true",
+  );
+  await page.keyboard.up("Space");
+  await expect(page.getByTestId("body-profile-overlay")).toBeVisible();
+  await expect(page.getByTestId("orbit-edit-overlay")).toHaveCount(0);
+
+  for (let cycle = 0; cycle < 2; cycle += 1) {
+    await page.getByTestId("view-orbit").click();
+    await expect(page.getByTestId("orbit-edit-overlay")).toBeVisible();
+    await page.getByTestId("edit-this-view").click();
+    await expect(page.getByTestId("body-profile-overlay")).toBeVisible();
+  }
+
+  await page.getByTestId("body-profile-scale").focus();
+  await page.keyboard.press("Space");
+  await expect(page.getByTestId("vase-viewport")).toHaveAttribute(
+    "data-interaction-mode",
+    "edit",
+  );
+
+  await page.getByRole("button", { name: "Top" }).click();
+  await expect(page.getByTestId("body-profile-unavailable")).toContainText(
+    "Body Profile is unavailable from Top or Bottom View",
+  );
+  await page.getByRole("button", { name: "Return to Side View" }).click();
+  await expect(page.getByTestId("body-profile-overlay")).toBeVisible();
+});
+
+test("Local Detail direct dragging commits a stronger protected deformation", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("mode-freeform").click();
+  await page.getByTestId("next-step").click();
+  await page.getByTestId("shape-tool-point").click();
+  await page.getByTestId("detail-response-strong").click();
+  const canvas = page.locator("canvas");
+  const bounds = await canvas.boundingBox();
+  expect(bounds).not.toBeNull();
+  const beforeOrbit = await savedDesign(page);
+  await page.getByTestId("view-orbit").click();
+  await expect(page.getByTestId("orbit-edit-overlay")).toBeVisible();
+  await expect(page.getByTestId("vase-viewport")).toHaveAttribute(
+    "data-orbit-controls-enabled",
+    "true",
+  );
+  expect(await savedDesign(page)).toEqual(beforeOrbit);
+  await page.getByTestId("edit-this-view").click();
+  await expect(page.getByTestId("shape-tool-point")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByTestId("orbit-edit-overlay")).toHaveCount(0);
+  await page.mouse.move(
+    bounds!.x + bounds!.width * 0.57,
+    bounds!.y + bounds!.height * 0.48,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    bounds!.x + bounds!.width * 0.63,
+    bounds!.y + bounds!.height * 0.48,
+    { steps: 8 },
+  );
+  await page.mouse.up();
+  const design = await savedDesign(page);
+  expect(
+    design.rings.some((ring: { localOffsets: { radialOffset: number }[] }) =>
+      ring.localOffsets.some((offset) => Math.abs(offset.radialOffset) > 0.5),
+    ),
+  ).toBe(true);
+  await expect(page.getByTestId("print-status")).not.toContainText(
+    "Cannot Apply",
+  );
+});
+
+test("touch Orbit rotates the camera and restores Body Profile", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("next-step").click();
+  await page.getByTestId("view-orbit").click();
+  const viewport = page.getByTestId("vase-viewport");
+  const canvas = page.locator("canvas");
+  const bounds = await canvas.boundingBox();
+  expect(bounds).not.toBeNull();
+  const beforeAzimuth = await viewport.getAttribute("data-camera-azimuth");
+  const startX = bounds!.x + bounds!.width * 0.24;
+  const startY = bounds!.y + bounds!.height * 0.7;
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setTouchEmulationEnabled", {
+    enabled: true,
+    maxTouchPoints: 2,
+  });
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: startX, y: startY, id: 17 }],
+  });
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [{ x: startX + 100, y: startY, id: 17 }],
+  });
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
+  await cdp.detach();
+  await expect
+    .poll(() => viewport.getAttribute("data-camera-azimuth"))
+    .not.toBe(beforeAzimuth);
+  await page.getByTestId("edit-this-view").click();
+  await expect(page.getByTestId("body-profile-overlay")).toBeVisible();
+});
+
+test("landing morph becomes static for reduced motion and mobile layout does not overflow", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await expect(page.getByTestId("landing-vase-morph")).toHaveAttribute(
+    "data-motion",
+    "reduced",
+  );
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    ),
+  ).toBe(true);
+  await page.goto("/studio");
+  await expect(page.getByTestId("studio-app")).toHaveAttribute(
+    "data-ready",
+    "true",
+  );
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    ),
+  ).toBe(true);
+});
+
+test("Review exposes separate physical-request and STL checkout forms", async ({
+  page,
+}) => {
+  await page.route("**/api/commerce/config", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        environment: "development",
+        physical: { ready: true, emailReady: true, missingRequired: [] },
+        digital: {
+          checkoutReady: true,
+          fulfillmentReady: true,
+          emailReady: true,
+          missingCheckout: [],
+          missingFulfillment: [],
+        },
+        services: {
+          supabase: true,
+          stripeTestMode: true,
+          stripePrice: true,
+          stripeWebhook: true,
+          applicationBaseUrl: true,
+          resend: true,
+        },
+      }),
+    });
+  });
+  await openFreshStudio(page);
+  await page.getByTestId("step-review").click();
+  await page.getByRole("button", { name: "Order a Physical Vase" }).click();
+  await expect(page.getByLabel("Customer name")).toBeVisible();
+  await expect(page.getByLabel("ZIP or postal code")).toBeVisible();
+  await page.getByRole("button", { name: "Order a Physical Vase" }).click();
+  await page.getByTestId("buy-stl").click();
+  await expect(page.getByLabel("Delivery email")).toBeVisible();
+  await expect(
+    page.getByText("Stripe-hosted test checkout · fixed price $9.99 USD."),
+  ).toBeVisible();
+});
+
+test("Review explains the physical-only configuration state", async ({
+  page,
+}) => {
+  await page.route("**/api/commerce/config", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        environment: "development",
+        physical: { ready: true, emailReady: false, missingRequired: [] },
+        digital: {
+          checkoutReady: false,
+          fulfillmentReady: false,
+          emailReady: false,
+          missingCheckout: [
+            "STRIPE_SECRET_KEY",
+            "STRIPE_STL_PRICE_ID",
+            "APP_BASE_URL",
+          ],
+          missingFulfillment: ["STRIPE_WEBHOOK_SECRET"],
+        },
+        services: {
+          supabase: true,
+          stripeTestMode: false,
+          stripePrice: false,
+          stripeWebhook: false,
+          applicationBaseUrl: false,
+          resend: false,
+        },
+      }),
+    });
+  });
+  await openFreshStudio(page);
+  await page.getByTestId("step-review").click();
+  await page.getByRole("button", { name: "Order a Physical Vase" }).click();
+  await expect(
+    page.getByText(
+      "The request will be saved, but confirmation email delivery is currently unavailable.",
+    ),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Submit quote request" }),
+  ).toBeEnabled();
+  await page.getByTestId("buy-stl").click();
+  await expect(
+    page.getByText(
+      "Missing: STRIPE_SECRET_KEY, STRIPE_STL_PRICE_ID, APP_BASE_URL.",
+    ),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Continue to Stripe" }),
+  ).toBeDisabled();
+});
+
+test("Review explains checkout without fulfillment configuration", async ({
+  page,
+}) => {
+  await page.route("**/api/commerce/config", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        environment: "development",
+        physical: { ready: true, emailReady: false, missingRequired: [] },
+        digital: {
+          checkoutReady: true,
+          fulfillmentReady: false,
+          emailReady: false,
+          missingCheckout: [],
+          missingFulfillment: ["STRIPE_WEBHOOK_SECRET"],
+        },
+        services: {
+          supabase: true,
+          stripeTestMode: true,
+          stripePrice: true,
+          stripeWebhook: false,
+          applicationBaseUrl: true,
+          resend: false,
+        },
+      }),
+    });
+  });
+  await openFreshStudio(page);
+  await page.getByTestId("step-review").click();
+  await page.getByTestId("buy-stl").click();
+  await expect(
+    page.getByText(
+      "Checkout is configured, but verified webhook fulfillment still requires setup before testing a purchase.",
+    ),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Continue to Stripe" }),
+  ).toBeEnabled();
 });
