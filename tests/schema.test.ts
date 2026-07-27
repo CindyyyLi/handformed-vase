@@ -69,7 +69,7 @@ function phaseOneDesign() {
   } as const;
 }
 
-describe("VaseDesign schema v5 on the Version 4 product branch", () => {
+describe("VaseDesign schema v6 for Version 5", () => {
   it("accepts and round-trips the current default design", () => {
     const design = createDefaultVaseDesign();
     expect(vaseDesignSchema.safeParse(design).success).toBe(true);
@@ -79,7 +79,7 @@ describe("VaseDesign schema v5 on the Version 4 product branch", () => {
   it("migrates Phase 2 rings into continuous Body Profile points", () => {
     const legacy = phaseTwoDesign();
     const migrated = migrateVaseDesign(legacy);
-    expect(migrated.schemaVersion).toBe(5);
+    expect(migrated.schemaVersion).toBe(6);
     expect(migrated.bodyProfile).toHaveLength(legacy.rings.length);
     expect(migrated.bodyProfile.map((point) => point.scale)).toEqual(
       legacy.rings.map((ring) => ring.radiusX),
@@ -99,7 +99,7 @@ describe("VaseDesign schema v5 on the Version 4 product branch", () => {
   it("continues to migrate Phase 1 saves through the Phase 2 model", () => {
     const legacy = phaseOneDesign();
     const migrated = migrateVaseDesign(legacy);
-    expect(migrated.schemaVersion).toBe(5);
+    expect(migrated.schemaVersion).toBe(6);
     expect(migrated.crossSection).toBe("square");
     expect(migrated.cornerRadius).toBe(12);
     expect(migrated.rings[4].localOffsets).toHaveLength(LOCAL_SECTOR_COUNT);
@@ -115,7 +115,7 @@ describe("VaseDesign schema v5 on the Version 4 product branch", () => {
   it("rejects unsupported versions and invalid stored data", () => {
     const design = createDefaultVaseDesign();
     expect(
-      vaseDesignSchema.safeParse({ ...design, schemaVersion: 6 }).success,
+      vaseDesignSchema.safeParse({ ...design, schemaVersion: 7 }).success,
     ).toBe(false);
     expect(() =>
       parseVaseDesign({ schemaVersion: 2, rings: "invalid" }),
@@ -142,7 +142,7 @@ describe("VaseDesign schema v5 on the Version 4 product branch", () => {
       material: "translucentPLA",
     };
     const migrated = parseVaseDesign(legacy);
-    expect(migrated.schemaVersion).toBe(5);
+    expect(migrated.schemaVersion).toBe(6);
     expect(migrated.profileSymmetry).toBe("symmetric");
     expect(
       migrated.angularBodyProfiles.every((angularProfile) =>
@@ -177,7 +177,7 @@ describe("VaseDesign schema v5 on the Version 4 product branch", () => {
       leftBodyProfile: left,
       rightBodyProfile: right,
     });
-    expect(migrated.schemaVersion).toBe(5);
+    expect(migrated.schemaVersion).toBe(6);
     expect(migrated.profileSymmetry).toBe("independent");
     expect(
       sampleAngularBodyProfileScale(migrated.angularBodyProfiles, 0.5, Math.PI),
@@ -227,6 +227,39 @@ describe("VaseDesign schema v5 on the Version 4 product branch", () => {
       },
     };
     expect(parseVaseDesign(JSON.parse(JSON.stringify(design)))).toEqual(design);
+  });
+
+  it("rejects invalid or duplicate Version 5 rim controls", () => {
+    const design = createDefaultVaseDesign();
+    const point = {
+      id: "rim-duplicate",
+      angle: 0,
+      offset: { x: 1, y: 2, z: 3 },
+      angularFalloff: 0.5,
+      verticalFalloff: 0.3,
+    };
+    expect(
+      vaseDesignSchema.safeParse({
+        ...design,
+        mode: "freeform",
+        rim: { ...design.rim, sculptPoints: [point, point] },
+      }).success,
+    ).toBe(false);
+    expect(
+      vaseDesignSchema.safeParse({
+        ...design,
+        rim: {
+          ...design.rim,
+          offset: { x: Number.NaN, y: 0, z: 0 },
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      vaseDesignSchema.safeParse({
+        ...design,
+        lean: { amount: 12, direction: 0 },
+      }).success,
+    ).toBe(false);
   });
 
   it("rejects unordered custom points and asymmetric Wheel local detail", () => {

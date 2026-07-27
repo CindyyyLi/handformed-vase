@@ -13,10 +13,84 @@ async function openFreshStudio(page: import("@playwright/test").Page) {
 
 async function savedDesign(page: import("@playwright/test").Page) {
   return page.evaluate(() => {
-    const saved = localStorage.getItem("handformed:vase-design:v5");
+    const saved = localStorage.getItem("handformed:vase-design:v6");
     return saved ? JSON.parse(saved) : null;
   });
 }
+
+test("Rim Sculpt modes edit through commands and keep Orbit separate", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("next-step").click();
+  await page.getByTestId("shape-tool-rim").click();
+  await expect(page.getByTestId("rim-sculpt-editor")).toBeVisible();
+  for (const mode of ["move", "tilt", "resize", "sculpt"]) {
+    await expect(page.getByTestId(`rim-mode-${mode}`)).toBeVisible();
+  }
+
+  await page.locator("details.rim-advanced summary").click();
+  await page.getByLabel("Rim X").fill("22");
+  let design = await savedDesign(page);
+  expect(design.rim.offset.x).toBe(22);
+  expect(design.lean.amount).toBe(22);
+
+  await page.getByTestId("rim-mode-tilt").click();
+  await page.getByLabel("Tilt X").fill("24");
+  design = await savedDesign(page);
+  expect(design.rim.tilt.x).toBe(24);
+
+  await page.getByTestId("rim-mode-resize").click();
+  await page.getByLabel("Opening scale").fill("1.25");
+  design = await savedDesign(page);
+  expect(design.rim.scale).toEqual({ x: 1.25, z: 1.25 });
+
+  await page.getByTestId("rim-influence-neck").click();
+  design = await savedDesign(page);
+  expect(design.rim.influence).toBe("neck");
+  const beforeOrbit = JSON.stringify(design);
+  await page.getByTestId("view-orbit").click();
+  await expect(page.getByTestId("orbit-edit-overlay")).toBeVisible();
+  expect(JSON.stringify(await savedDesign(page))).toBe(beforeOrbit);
+  await page.getByTestId("edit-this-view").click();
+  await expect(page.getByTestId("orbit-edit-overlay")).toHaveCount(0);
+
+  await page.getByTestId("undo-button").click();
+  expect((await savedDesign(page)).rim.influence).toBe("upperBody");
+  await page.getByTestId("redo-button").click();
+  expect((await savedDesign(page)).rim.influence).toBe("neck");
+});
+
+test("Wheel asymmetric rim tools require confirmed Freeform conversion", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("next-step").click();
+  await page.getByTestId("shape-tool-rim").click();
+  await page.getByTestId("rim-mode-sculpt").click();
+  await expect(
+    page.getByRole("dialog", { name: "Convert Wheel vase to Freeform" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  expect(await savedDesign(page)).toBeNull();
+
+  await page.getByTestId("rim-mode-sculpt").click();
+  await page.getByRole("button", { name: "Convert to Freeform" }).click();
+  let design = await savedDesign(page);
+  expect(design.mode).toBe("freeform");
+  await expect(page.getByTestId("rim-mode-sculpt")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+
+  await page.getByTestId("undo-button").click();
+  design = await savedDesign(page);
+  expect(design.mode).toBe("wheel");
+  await expect(page.getByTestId("rim-mode-move")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+});
 
 test("new Wheel and Freeform presets are uniform and mode-safe", async ({
   page,
@@ -211,26 +285,26 @@ test("Phase 2 saves migrate and invalid saves show a friendly fallback", async (
   await page.getByTestId("cross-section-oval").click();
   await page.evaluate(() => {
     const current = JSON.parse(
-      localStorage.getItem("handformed:vase-design:v5")!,
+      localStorage.getItem("handformed:vase-design:v6")!,
     );
     const legacy = { ...current };
     delete legacy.bodyProfile;
     delete legacy.customCrossSection;
     legacy.schemaVersion = 2;
     localStorage.setItem("handformed:vase-design:v2", JSON.stringify(legacy));
-    localStorage.removeItem("handformed:vase-design:v5");
+    localStorage.removeItem("handformed:vase-design:v6");
   });
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.getByTestId("persistence-notice")).toContainText(
     "upgraded",
   );
-  expect((await savedDesign(page)).schemaVersion).toBe(5);
+  expect((await savedDesign(page)).schemaVersion).toBe(6);
   expect((await savedDesign(page)).crossSection).toBe("oval");
 
   await page.evaluate(() => {
     localStorage.setItem(
-      "handformed:vase-design:v5",
-      JSON.stringify({ schemaVersion: 5, bodyProfile: "invalid" }),
+      "handformed:vase-design:v6",
+      JSON.stringify({ schemaVersion: 6, bodyProfile: "invalid" }),
     );
   });
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -294,7 +368,7 @@ test("Transform, Surface, Finish, and protected Review purchasing remain functio
   await page.getByTestId("buy-stl").click();
   await expect(page.getByLabel("Delivery email")).toBeVisible();
   await expect(page.getByText(/Missing:/).last()).toBeVisible();
-  expect((await savedDesign(page)).schemaVersion).toBe(5);
+  expect((await savedDesign(page)).schemaVersion).toBe(6);
 });
 
 test("Independent Sides and the separate View toolbar preserve modeling state", async ({

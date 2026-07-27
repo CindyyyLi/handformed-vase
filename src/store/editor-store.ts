@@ -11,7 +11,8 @@ import {
 } from "@/validation/print-validation";
 import { create } from "zustand";
 
-export const STORAGE_KEY = "handformed:vase-design:v5";
+export const STORAGE_KEY = "handformed:vase-design:v6";
+export const VERSION_FIVE_STORAGE_KEY = "handformed:vase-design:v5";
 export const PHASE_FOUR_STORAGE_KEY = "handformed:vase-design:v4";
 export const PHASE_THREE_STORAGE_KEY = "handformed:vase-design:v3";
 export const PHASE_TWO_STORAGE_KEY = "handformed:vase-design:v2";
@@ -121,22 +122,27 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   loadLocally: () => {
     try {
       const current = localStorage.getItem(STORAGE_KEY);
-      const phaseFour = current
+      const versionFive = current
         ? null
-        : localStorage.getItem(PHASE_FOUR_STORAGE_KEY);
+        : localStorage.getItem(VERSION_FIVE_STORAGE_KEY);
+      const phaseFour =
+        current || versionFive
+          ? null
+          : localStorage.getItem(PHASE_FOUR_STORAGE_KEY);
       const phaseThree =
-        current || phaseFour
+        current || versionFive || phaseFour
           ? null
           : localStorage.getItem(PHASE_THREE_STORAGE_KEY);
       const phaseTwo =
-        current || phaseFour || phaseThree
+        current || versionFive || phaseFour || phaseThree
           ? null
           : localStorage.getItem(PHASE_TWO_STORAGE_KEY);
       const legacy =
-        current || phaseFour || phaseThree || phaseTwo
+        current || versionFive || phaseFour || phaseThree || phaseTwo
           ? null
           : localStorage.getItem(LEGACY_STORAGE_KEY);
-      const saved = current ?? phaseFour ?? phaseThree ?? phaseTwo ?? legacy;
+      const saved =
+        current ?? versionFive ?? phaseFour ?? phaseThree ?? phaseTwo ?? legacy;
       if (!saved) {
         set({ isInitialized: true, loadNotice: null });
         return false;
@@ -151,8 +157,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         selectedRing: Math.min(get().selectedRing, design.rings.length - 1),
         isInitialized: true,
         loadNotice:
-          phaseFour || phaseThree || phaseTwo || legacy
-            ? "Your saved vase was upgraded to Version 4 without changing its shape."
+          versionFive || phaseFour || phaseThree || phaseTwo || legacy
+            ? "Your saved vase was upgraded to Version 5 without changing its shape."
             : null,
       });
       return true;

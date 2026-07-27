@@ -44,6 +44,15 @@ export function createDefaultVaseDesign(): VaseDesign {
     })),
     twist: { amount: 0, influence: "whole" },
     lean: { amount: 0, direction: 0 },
+    rim: {
+      version: 1,
+      offset: { x: 0, y: 0, z: 0 },
+      tilt: { x: 0, z: 0 },
+      scale: { x: 1, z: 1 },
+      influence: "upperBody",
+      sculptPoints: [],
+      compatibility: "none",
+    },
     taper: { amount: 0 },
     geometryStyle: "smooth",
     surface: {

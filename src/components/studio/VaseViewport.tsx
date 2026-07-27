@@ -19,8 +19,9 @@ import {
   SRGBColorSpace,
 } from "three";
 import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
-import type { ShapeTool } from "./StepPanel";
+import type { RimMode, ShapeTool } from "./StepPanel";
 import { BodyProfileOverlay } from "./BodyProfileOverlay";
+import { RimSculptHandles } from "./RimSculptHandles";
 
 export interface SurfaceRegion {
   ringIndex: number;
@@ -379,6 +380,10 @@ export function VaseViewport({
   selectedRing,
   selectedSector,
   shapeTool,
+  rimMode,
+  linkRimProportions,
+  selectedRimPointId,
+  onSelectRimPoint,
   localEditing,
   reviewMode,
   orbitActive,
@@ -410,6 +415,10 @@ export function VaseViewport({
   selectedRing: number;
   selectedSector: number;
   shapeTool: ShapeTool;
+  rimMode: RimMode;
+  linkRimProportions: boolean;
+  selectedRimPointId: string | null;
+  onSelectRimPoint: (pointId: string | null) => void;
   localEditing: boolean;
   reviewMode: boolean;
   orbitActive: boolean;
@@ -449,12 +458,15 @@ export function VaseViewport({
       ? "Orbit active · modeling paused"
       : shapeTool === "point"
         ? "Hover a region · drag outward or inward"
-        : shapeTool === "profile"
-          ? "Pull the outline · click between points to add"
-          : "Scroll or pinch to zoom";
+        : shapeTool === "rim"
+          ? `Rim Sculpt · ${rimMode[0].toUpperCase() + rimMode.slice(1)}`
+          : shapeTool === "profile"
+            ? "Pull the outline · click between points to add"
+            : "Scroll or pinch to zoom";
 
   return (
     <div
+      aria-label={`${instruction}. Use the labeled view controls and Advanced rim inputs for keyboard-accessible adjustments.`}
       className={`viewport-shell tool-${shapeTool} ${orbitActive ? "orbit-active" : ""}`}
       data-camera-azimuth={cameraView.azimuth.toFixed(4)}
       data-camera-elevation={cameraView.elevation.toFixed(4)}
@@ -465,6 +477,8 @@ export function VaseViewport({
       data-orbit-controls-enabled={orbitActive ? "true" : "false"}
       data-profile-azimuth={profileAzimuth.toFixed(4)}
       data-testid="vase-viewport"
+      role="region"
+      tabIndex={0}
     >
       <Canvas
         camera={{
@@ -521,6 +535,16 @@ export function VaseViewport({
           selectedRing={selectedRing}
           selectedSector={selectedSector}
           shapeTool={shapeTool}
+        />
+        <RimSculptHandles
+          active={geometryEditingActive && shapeTool === "rim"}
+          design={design}
+          linked={linkRimProportions}
+          mode={rimMode}
+          selectedPointId={selectedRimPointId}
+          onSelectPoint={onSelectRimPoint}
+          onCommit={onCommit}
+          onPreview={onPreview}
         />
         <ContactShadows
           blur={2.8}

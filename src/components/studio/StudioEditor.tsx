@@ -14,7 +14,8 @@ import type { BodyProfileSide } from "@/domain/vase-design";
 import { BodyProfileEditor } from "./BodyProfileEditor";
 import { PrintPanel } from "./PrintPanel";
 import { RingEditor, type DetailResponse, type DetailSize } from "./RingEditor";
-import { StepPanel, type ShapeTool } from "./StepPanel";
+import { RangeControl } from "./ControlPrimitives";
+import { StepPanel, type RimMode, type ShapeTool } from "./StepPanel";
 import { STUDIO_STEPS, StudioHeader, type StudioStep } from "./StudioHeader";
 import {
   VaseViewport,
@@ -76,6 +77,8 @@ export function StudioEditor() {
   const [saved, setSaved] = useState(false);
   const [activeStep, setActiveStep] = useState<StudioStep>("base");
   const [shapeTool, setShapeTool] = useState<ShapeTool>("profile");
+  const [rimMode, setRimMode] = useState<RimMode>("move");
+  const [linkRimProportions, setLinkRimProportions] = useState(true);
   const [profileSide, setProfileSide] = useState<BodyProfileSide>("shared");
   const [orbitSource, setOrbitSource] = useState<OrbitSource | null>(null);
   const orbitSourceRef = useRef<OrbitSource | null>(null);
@@ -99,6 +102,9 @@ export function StudioEditor() {
   const [selectedProfilePointId, setSelectedProfilePointId] = useState<
     string | null
   >("profile-middle");
+  const [selectedRimPointId, setSelectedRimPointId] = useState<string | null>(
+    null,
+  );
 
   useEffect(() => {
     loadLocally();
@@ -113,6 +119,14 @@ export function StudioEditor() {
   )
     ? selectedProfilePointId
     : (activeProfile[Math.floor(activeProfile.length / 2)]?.id ?? null);
+  const effectiveSelectedRimPointId = design.rim.sculptPoints.some(
+    (point) => point.id === selectedRimPointId,
+  )
+    ? selectedRimPointId
+    : null;
+  const selectedRimPoint = design.rim.sculptPoints.find(
+    (point) => point.id === effectiveSelectedRimPointId,
+  );
 
   const previewDesign = useMemo(
     () =>
@@ -152,6 +166,8 @@ export function StudioEditor() {
     adapter.emit({ type: "RESET_DESIGN" });
     setActiveStep("base");
     setShapeTool("profile");
+    setRimMode("move");
+    setLinkRimProportions(true);
     editingToolBeforeOrbit.current = "profile";
     setProfileSide("shared");
     orbitSourceRef.current = null;
@@ -159,6 +175,7 @@ export function StudioEditor() {
     setProfileAzimuth(Math.PI / 2);
     setPreviewCommand(null);
     setSelectedProfilePointId("profile-middle");
+    setSelectedRimPointId(null);
   };
 
   const activeIndex = STUDIO_STEPS.indexOf(activeStep);
@@ -169,6 +186,10 @@ export function StudioEditor() {
       : null;
   const effectiveShapeTool: ShapeTool =
     design.mode === "wheel" && shapeTool === "point" ? "profile" : shapeTool;
+  const effectiveRimMode: RimMode =
+    design.mode === "wheel" && rimMode === "sculpt" ? "move" : rimMode;
+  const effectiveLinkRimProportions =
+    design.mode === "wheel" ? true : linkRimProportions;
   const viewportTool: ShapeTool = effectiveShapeTool;
   const orbitModeActive = orbitSource !== null;
   const manualOrbitActive = orbitSource === "button";
@@ -302,6 +323,10 @@ export function StudioEditor() {
             editingToolBeforeOrbit.current = tool;
             setShapeTool(tool);
           }}
+          rimMode={effectiveRimMode}
+          onRimModeChange={setRimMode}
+          linkRimProportions={effectiveLinkRimProportions}
+          onLinkRimProportionsChange={setLinkRimProportions}
           onProfileSideChange={setProfileSide}
           profileAzimuth={profileAzimuth}
           profileSide={profileSide}
@@ -345,6 +370,10 @@ export function StudioEditor() {
             onSelectRing={selectRing}
             onCommit={commitCommand}
             onPreview={setPreviewCommand}
+            rimMode={effectiveRimMode}
+            linkRimProportions={effectiveLinkRimProportions}
+            selectedRimPointId={effectiveSelectedRimPointId}
+            onSelectRimPoint={setSelectedRimPointId}
             onSelectProfilePoint={setSelectedProfilePointId}
             onSelectProfileSide={setProfileSide}
             profileSide={profileSide}
@@ -371,7 +400,7 @@ export function StudioEditor() {
                 onSelectPoint={setSelectedProfilePointId}
                 selectedPointId={effectiveSelectedProfilePointId}
               />
-            ) : activeStep === "shape" ? (
+            ) : activeStep === "shape" && effectiveShapeTool === "point" ? (
               <RingEditor
                 angularFalloff={angularFalloff}
                 detailSize={detailSize}
@@ -393,6 +422,107 @@ export function StudioEditor() {
                 selectedSector={selectedSector}
                 response={detailResponse}
               />
+            ) : activeStep === "shape" ? (
+              <section
+                className="ring-editor rim-sculpt-editor"
+                aria-label="Rim Sculpt controls"
+                data-testid="rim-sculpt-editor"
+              >
+                <div className="ring-editor-copy">
+                  <p className="ring-eyebrow">
+                    Rim Sculpt ·{" "}
+                    {effectiveRimMode[0].toUpperCase() +
+                      effectiveRimMode.slice(1)}
+                  </p>
+                  <h2>Work directly on the opening</h2>
+                  <p>
+                    {effectiveRimMode === "move"
+                      ? "Drag the center dot to bend the vase toward this view."
+                      : effectiveRimMode === "tilt"
+                        ? "Drag the orange orientation handle to set the rim plane."
+                        : effectiveRimMode === "resize"
+                          ? `Drag a square handle to ${effectiveLinkRimProportions ? "scale the opening uniformly" : "change width or depth independently"}.`
+                          : "Choose a rim point and pull it in 3D; nearby rim and neck regions follow smoothly."}
+                  </p>
+                </div>
+                <div className="rim-editor-readout" aria-live="polite">
+                  <span>
+                    Influence ·{" "}
+                    {design.rim.influence === "upperBody"
+                      ? "Upper Body"
+                      : design.rim.influence === "wholeBody"
+                        ? "Whole Body"
+                        : "Neck"}
+                  </span>
+                  <strong>
+                    {effectiveRimMode === "tilt"
+                      ? `${Math.hypot(design.rim.tilt.x, design.rim.tilt.z).toFixed(1)}°`
+                      : effectiveRimMode === "resize"
+                        ? `${Math.round(design.rim.scale.x * 100)}% × ${Math.round(design.rim.scale.z * 100)}%`
+                        : effectiveRimMode === "sculpt"
+                          ? selectedRimPoint
+                            ? `${Math.hypot(selectedRimPoint.offset.x, selectedRimPoint.offset.y, selectedRimPoint.offset.z).toFixed(1)} mm`
+                            : "Choose a point"
+                          : `${Math.hypot(design.rim.offset.x, design.rim.offset.y, design.rim.offset.z).toFixed(1)} mm`}
+                  </strong>
+                </div>
+                {effectiveRimMode === "sculpt" ? (
+                  <div className="rim-point-controls">
+                    {selectedRimPoint ? (
+                      <>
+                        <RangeControl
+                          label="Angular falloff"
+                          max={Math.PI}
+                          min={0.12}
+                          onChange={(angularFalloff) =>
+                            commitCommand({
+                              type: "MOVE_RIM_SCULPT_POINT",
+                              pointId: selectedRimPoint.id,
+                              angularFalloff,
+                            })
+                          }
+                          step={0.05}
+                          formatValue={(value) =>
+                            `${Math.round((value * 180) / Math.PI)}°`
+                          }
+                          value={selectedRimPoint.angularFalloff}
+                        />
+                        <RangeControl
+                          label="Vertical falloff"
+                          max={1}
+                          min={0.08}
+                          onChange={(verticalFalloff) =>
+                            commitCommand({
+                              type: "MOVE_RIM_SCULPT_POINT",
+                              pointId: selectedRimPoint.id,
+                              verticalFalloff,
+                            })
+                          }
+                          step={0.04}
+                          formatValue={(value) => `${Math.round(value * 100)}%`}
+                          value={selectedRimPoint.verticalFalloff}
+                        />
+                        <button
+                          onClick={() => {
+                            commitCommand({
+                              type: "DELETE_RIM_SCULPT_POINT",
+                              pointId: selectedRimPoint.id,
+                            });
+                            setSelectedRimPointId(null);
+                          }}
+                          type="button"
+                        >
+                          Delete Selected Point
+                        </button>
+                      </>
+                    ) : (
+                      <p>
+                        Choose one of the rim markers to add a sculpt point.
+                      </p>
+                    )}
+                  </div>
+                ) : null}
+              </section>
             ) : (
               <section className="step-footer-copy">
                 <p>

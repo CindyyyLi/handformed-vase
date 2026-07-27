@@ -22,6 +22,7 @@ import {
   type BodyProfileSide,
   type CrossSection,
   type CustomCrossSectionPoint,
+  type RimSculptPoint,
   type VaseDesign,
 } from "@/domain/vase-design";
 
@@ -124,6 +125,39 @@ export type EditorCommand =
       amount?: number;
       direction?: number;
     }
+  | {
+      type: "SET_RIM_MOVE";
+      offset: Partial<VaseDesign["rim"]["offset"]>;
+    }
+  | {
+      type: "SET_RIM_TILT";
+      tilt: Partial<VaseDesign["rim"]["tilt"]>;
+    }
+  | {
+      type: "SET_RIM_RESIZE";
+      scaleX?: number;
+      scaleZ?: number;
+      linked: boolean;
+    }
+  | {
+      type: "SET_RIM_INFLUENCE";
+      influence: VaseDesign["rim"]["influence"];
+    }
+  | {
+      type: "RESET_RIM_MODE";
+      mode: "move" | "tilt" | "resize" | "sculpt";
+    }
+  | { type: "RESET_ALL_RIM_CHANGES" }
+  | { type: "ADD_RIM_SCULPT_POINT"; point: RimSculptPoint }
+  | {
+      type: "MOVE_RIM_SCULPT_POINT";
+      pointId: string;
+      angle?: number;
+      offset?: Partial<RimSculptPoint["offset"]>;
+      angularFalloff?: number;
+      verticalFalloff?: number;
+    }
+  | { type: "DELETE_RIM_SCULPT_POINT"; pointId: string }
   | { type: "SET_TAPER"; amount: number }
   | { type: "SET_GEOMETRY_STYLE"; style: VaseDesign["geometryStyle"] }
   | {
@@ -238,13 +272,46 @@ function withMaximumWidth(design: VaseDesign): VaseDesign {
     300,
     Math.max(
       30,
-      (profileMaximum * sectionMaximum * taperMaximum +
+      (profileMaximum *
+        sectionMaximum *
+        taperMaximum *
+        Math.max(design.rim.scale.x, design.rim.scale.z) +
         localMaximum +
+        Math.max(
+          0,
+          ...design.rim.sculptPoints.map((point) =>
+            Math.hypot(point.offset.x, point.offset.z),
+          ),
+        ) +
         patternMaximum) *
-        2,
+        2 +
+        Math.hypot(design.rim.offset.x, design.rim.offset.z),
     ),
   );
   return { ...design, maxWidth: maximum };
+}
+
+function withRimOffset(
+  design: VaseDesign,
+  offset: VaseDesign["rim"]["offset"],
+  compatibility: VaseDesign["rim"]["compatibility"],
+): VaseDesign {
+  const amount = Math.hypot(offset.x, offset.z);
+  const direction =
+    amount < 0.000001 ? 0 : (Math.atan2(offset.z, offset.x) * 180) / Math.PI;
+  return withMaximumWidth({
+    ...design,
+    lean: { amount, direction },
+    rim: { ...design.rim, offset, compatibility },
+  });
+}
+
+function clampTilt(tilt: VaseDesign["rim"]["tilt"]): VaseDesign["rim"]["tilt"] {
+  const x = clamp(tilt.x, -42, 42);
+  const z = clamp(tilt.z, -42, 42);
+  const magnitude = Math.hypot(x, z);
+  if (magnitude <= 42) return { x, z };
+  return { x: (x / magnitude) * 42, z: (z / magnitude) * 42 };
 }
 
 function replaceCrossSection(
@@ -569,6 +636,14 @@ export function applyDesignCommand(
             : design.bodyProfile,
         crossSection: "round",
         twist: { ...design.twist, amount: 0 },
+        rim: {
+          ...design.rim,
+          scale: {
+            x: (design.rim.scale.x + design.rim.scale.z) / 2,
+            z: (design.rim.scale.x + design.rim.scale.z) / 2,
+          },
+          sculptPoints: [],
+        },
         rings: design.rings.map((ring) => {
           const radius = (ring.radiusX + ring.radiusY) / 2;
           return {
@@ -914,18 +989,206 @@ export function applyDesignCommand(
         },
       };
 
-    case "SET_LEAN":
+    case "SET_LEAN": {
+      const amount = clamp(command.amount ?? design.lean.amount, 0, 40);
+      const direction = clamp(
+        command.direction ?? design.lean.direction,
+        -180,
+        180,
+      );
+      return withRimOffset(
+        design,
+        {
+          ...design.rim.offset,
+          x: Math.cos((direction * Math.PI) / 180) * amount,
+          z: Math.sin((direction * Math.PI) / 180) * amount,
+        },
+        design.rim.compatibility,
+      );
+    }
+
+    case "SET_RIM_MOVE":
+      return withRimOffset(
+        design,
+        {
+          x: clamp(command.offset.x ?? design.rim.offset.x, -65, 65),
+          y: clamp(command.offset.y ?? design.rim.offset.y, -35, 35),
+          z: clamp(command.offset.z ?? design.rim.offset.z, -65, 65),
+        },
+        "none",
+      );
+
+    case "SET_RIM_TILT":
       return {
         ...design,
-        lean: {
-          amount: clamp(command.amount ?? design.lean.amount, 0, 40),
-          direction: clamp(
-            command.direction ?? design.lean.direction,
-            -180,
-            180,
-          ),
+        rim: {
+          ...design.rim,
+          tilt: clampTilt({
+            x: command.tilt.x ?? design.rim.tilt.x,
+            z: command.tilt.z ?? design.rim.tilt.z,
+          }),
+          compatibility: "none",
         },
       };
+
+    case "SET_RIM_RESIZE": {
+      const minimumScale = Math.max(
+        0.4,
+        (design.wallThickness + 10) /
+          Math.max(10, sampleBodyProfileScale(design.bodyProfile, 1)),
+      );
+      const requestedX = clamp(
+        command.scaleX ?? design.rim.scale.x,
+        minimumScale,
+        1.8,
+      );
+      const requestedZ = clamp(
+        command.scaleZ ?? design.rim.scale.z,
+        minimumScale,
+        1.8,
+      );
+      const linkedScale = clamp(
+        command.scaleX ?? command.scaleZ ?? design.rim.scale.x,
+        minimumScale,
+        1.8,
+      );
+      if (design.mode === "wheel" && !command.linked) return design;
+      return withMaximumWidth({
+        ...design,
+        rim: {
+          ...design.rim,
+          scale: command.linked
+            ? { x: linkedScale, z: linkedScale }
+            : { x: requestedX, z: requestedZ },
+          compatibility: "none",
+        },
+      });
+    }
+
+    case "SET_RIM_INFLUENCE":
+      return {
+        ...design,
+        rim: {
+          ...design.rim,
+          influence: command.influence,
+          compatibility: "none",
+        },
+      };
+
+    case "RESET_RIM_MODE":
+      if (command.mode === "move") {
+        return withRimOffset(design, { x: 0, y: 0, z: 0 }, "none");
+      }
+      if (command.mode === "tilt") {
+        return {
+          ...design,
+          rim: { ...design.rim, tilt: { x: 0, z: 0 }, compatibility: "none" },
+        };
+      }
+      if (command.mode === "resize") {
+        return withMaximumWidth({
+          ...design,
+          rim: { ...design.rim, scale: { x: 1, z: 1 }, compatibility: "none" },
+        });
+      }
+      return {
+        ...design,
+        rim: { ...design.rim, sculptPoints: [], compatibility: "none" },
+      };
+
+    case "ADD_RIM_SCULPT_POINT":
+      if (
+        design.mode === "wheel" ||
+        design.rim.sculptPoints.length >= LOCAL_SECTOR_COUNT ||
+        design.rim.sculptPoints.some((point) => point.id === command.point.id)
+      ) {
+        return design;
+      }
+      return withMaximumWidth({
+        ...design,
+        rim: {
+          ...design.rim,
+          compatibility: "none",
+          sculptPoints: [
+            ...design.rim.sculptPoints,
+            {
+              ...command.point,
+              angle: normalizeAngle(command.point.angle),
+              offset: {
+                x: clamp(command.point.offset.x, -24, 24),
+                y: clamp(command.point.offset.y, -24, 24),
+                z: clamp(command.point.offset.z, -24, 24),
+              },
+              angularFalloff: clamp(
+                command.point.angularFalloff,
+                0.12,
+                Math.PI,
+              ),
+              verticalFalloff: clamp(command.point.verticalFalloff, 0.08, 1),
+            },
+          ].sort((a, b) => a.angle - b.angle),
+        },
+      });
+
+    case "MOVE_RIM_SCULPT_POINT": {
+      if (design.mode === "wheel") return design;
+      const selected = design.rim.sculptPoints.find(
+        (point) => point.id === command.pointId,
+      );
+      if (!selected) return design;
+      return withMaximumWidth({
+        ...design,
+        rim: {
+          ...design.rim,
+          compatibility: "none",
+          sculptPoints: design.rim.sculptPoints
+            .map((point) =>
+              point.id === command.pointId
+                ? {
+                    ...point,
+                    angle: normalizeAngle(command.angle ?? point.angle),
+                    offset: {
+                      x: clamp(command.offset?.x ?? point.offset.x, -24, 24),
+                      y: clamp(command.offset?.y ?? point.offset.y, -24, 24),
+                      z: clamp(command.offset?.z ?? point.offset.z, -24, 24),
+                    },
+                    angularFalloff: clamp(
+                      command.angularFalloff ?? point.angularFalloff,
+                      0.12,
+                      Math.PI,
+                    ),
+                    verticalFalloff: clamp(
+                      command.verticalFalloff ?? point.verticalFalloff,
+                      0.08,
+                      1,
+                    ),
+                  }
+                : point,
+            )
+            .sort((a, b) => a.angle - b.angle),
+        },
+      });
+    }
+
+    case "DELETE_RIM_SCULPT_POINT":
+      if (design.mode === "wheel") return design;
+      return withMaximumWidth({
+        ...design,
+        rim: {
+          ...design.rim,
+          sculptPoints: design.rim.sculptPoints.filter(
+            (point) => point.id !== command.pointId,
+          ),
+          compatibility: "none",
+        },
+      });
+
+    case "RESET_ALL_RIM_CHANGES":
+      return withMaximumWidth({
+        ...design,
+        lean: { amount: 0, direction: 0 },
+        rim: createDefaultVaseDesign().rim,
+      });
 
     case "SET_TAPER":
       return withMaximumWidth({

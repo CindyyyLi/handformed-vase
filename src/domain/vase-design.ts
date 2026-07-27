@@ -5,7 +5,7 @@ import {
   migrateSideProfilesToAngularField,
 } from "./angular-profile";
 
-export const SCHEMA_VERSION = 5 as const;
+export const SCHEMA_VERSION = 6 as const;
 export const LOCAL_SECTOR_COUNT = 16;
 export const BODY_PROFILE_MIN_POINTS = 2;
 export const BODY_PROFILE_MAX_POINTS = 16;
@@ -78,6 +78,42 @@ export const localOffsetSchema = z.object({
   radialOffset: z.number().finite().min(-12).max(12),
 });
 
+export const rimSculptPointSchema = z.object({
+  id: stableIdSchema,
+  angle: z
+    .number()
+    .finite()
+    .min(0)
+    .max(Math.PI * 2),
+  offset: z.object({
+    x: z.number().finite().min(-24).max(24),
+    y: z.number().finite().min(-24).max(24),
+    z: z.number().finite().min(-24).max(24),
+  }),
+  angularFalloff: z.number().finite().min(0.12).max(Math.PI),
+  verticalFalloff: z.number().finite().min(0.08).max(1),
+});
+
+export const rimTransformSchema = z.object({
+  version: z.literal(1),
+  offset: z.object({
+    x: z.number().finite().min(-65).max(65),
+    y: z.number().finite().min(-35).max(35),
+    z: z.number().finite().min(-65).max(65),
+  }),
+  tilt: z.object({
+    x: z.number().finite().min(-42).max(42),
+    z: z.number().finite().min(-42).max(42),
+  }),
+  scale: z.object({
+    x: z.number().finite().min(0.4).max(1.8),
+    z: z.number().finite().min(0.4).max(1.8),
+  }),
+  influence: z.enum(["neck", "upperBody", "wholeBody"]),
+  sculptPoints: z.array(rimSculptPointSchema).max(LOCAL_SECTOR_COUNT),
+  compatibility: z.enum(["none", "legacyLean"]),
+});
+
 export const vaseRingSchema = z.object({
   normalizedHeight: z.number().finite().min(0).max(1),
   radiusX: z.number().finite().positive(),
@@ -88,9 +124,9 @@ export const vaseRingSchema = z.object({
   localOffsets: z.array(localOffsetSchema).length(LOCAL_SECTOR_COUNT),
 });
 
-export const vaseDesignSchema = z
+const phaseFiveDesignSchema = z
   .object({
-    schemaVersion: z.literal(SCHEMA_VERSION),
+    schemaVersion: z.literal(5),
     mode: z.enum(["wheel", "freeform"]),
     height: z.number().finite().min(80).max(300),
     maxWidth: z.number().finite().min(30).max(300),
@@ -311,6 +347,92 @@ export const vaseDesignSchema = z
     }
   });
 
+export const vaseDesignSchema = z
+  .object({
+    ...phaseFiveDesignSchema.shape,
+    schemaVersion: z.literal(SCHEMA_VERSION),
+    rim: rimTransformSchema,
+  })
+  .superRefine((design, context) => {
+    const legacyCheck = phaseFiveDesignSchema.safeParse({
+      ...design,
+      schemaVersion: 5,
+    });
+    if (!legacyCheck.success) {
+      legacyCheck.error.issues.forEach((issue) =>
+        context.addIssue({
+          code: "custom",
+          path: issue.path,
+          message: issue.message,
+        }),
+      );
+    }
+
+    const horizontalOffset = Math.hypot(
+      design.rim.offset.x,
+      design.rim.offset.z,
+    );
+    const leanDirection =
+      horizontalOffset < 0.000001
+        ? 0
+        : (Math.atan2(design.rim.offset.z, design.rim.offset.x) * 180) /
+          Math.PI;
+    if (
+      Math.abs(design.lean.amount - horizontalOffset) > 0.0001 ||
+      (horizontalOffset > 0.000001 &&
+        Math.abs(design.lean.direction - leanDirection) > 0.0001)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["lean"],
+        message: "Lean must remain synchronized with the rim center offset.",
+      });
+    }
+
+    const pointIds = new Set<string>();
+    design.rim.sculptPoints.forEach((point, index) => {
+      if (pointIds.has(point.id)) {
+        context.addIssue({
+          code: "custom",
+          path: ["rim", "sculptPoints", index, "id"],
+          message: "Rim Sculpt point IDs must be unique.",
+        });
+      }
+      pointIds.add(point.id);
+    });
+
+    if (
+      design.mode === "wheel" &&
+      (Math.abs(design.rim.scale.x - design.rim.scale.z) > 0.0001 ||
+        design.rim.sculptPoints.length > 0)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["rim"],
+        message:
+          "Wheel rim edits must preserve linked scale and rotational symmetry.",
+      });
+    }
+
+    if (
+      design.rim.compatibility === "legacyLean" &&
+      (Math.abs(design.rim.offset.y) > 0.0001 ||
+        Math.abs(design.rim.tilt.x) > 0.0001 ||
+        Math.abs(design.rim.tilt.z) > 0.0001 ||
+        design.rim.influence !== "wholeBody" ||
+        design.rim.scale.x !== 1 ||
+        design.rim.scale.z !== 1 ||
+        design.rim.sculptPoints.length > 0)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["rim", "compatibility"],
+        message:
+          "Legacy Lean compatibility may only represent the migrated lean.",
+      });
+    }
+  });
+
 const phaseTwoDesignSchema = z.object({
   schemaVersion: z.literal(2),
   mode: z.enum(["wheel", "freeform"]),
@@ -364,7 +486,7 @@ const phaseThreeDesignSchema = phaseTwoDesignSchema.extend({
 });
 
 const phaseFourDesignSchema = z.object({
-  ...vaseDesignSchema.shape,
+  ...phaseFiveDesignSchema.shape,
   schemaVersion: z.literal(4),
   angularBodyProfiles: z.never().optional(),
   leftBodyProfile: z
@@ -426,6 +548,9 @@ export type CustomCrossSectionPoint = z.infer<
 >;
 export type CrossSection = VaseDesign["crossSection"];
 export type LocalOffset = VaseRing["localOffsets"][number];
+export type RimSculptPoint = z.infer<typeof rimSculptPointSchema>;
+export type RimTransform = z.infer<typeof rimTransformSchema>;
+export type RimInfluence = RimTransform["influence"];
 
 export function createLocalOffsets(
   source: Array<{ angle: number; radialOffset: number }> = [],
@@ -571,7 +696,9 @@ function phaseThreeToPhaseFour(
   });
 }
 
-function phaseFourToPhaseFive(value: unknown): VaseDesign {
+function phaseFourToPhaseFive(
+  value: unknown,
+): z.infer<typeof phaseFiveDesignSchema> {
   const legacy = phaseFourDesignSchema.parse(value);
   const angularBodyProfiles =
     legacy.profileSymmetry === "independent"
@@ -581,10 +708,32 @@ function phaseFourToPhaseFive(value: unknown): VaseDesign {
           legacy.rightBodyProfile,
         )
       : createAngularBodyProfiles(legacy.bodyProfile);
+  return phaseFiveDesignSchema.parse({
+    ...legacy,
+    schemaVersion: 5,
+    angularBodyProfiles,
+  });
+}
+
+function phaseFiveToPhaseSix(value: unknown): VaseDesign {
+  const legacy = phaseFiveDesignSchema.parse(value);
+  const offset = {
+    x: Math.cos((legacy.lean.direction * Math.PI) / 180) * legacy.lean.amount,
+    y: 0,
+    z: Math.sin((legacy.lean.direction * Math.PI) / 180) * legacy.lean.amount,
+  };
   return vaseDesignSchema.parse({
     ...legacy,
     schemaVersion: SCHEMA_VERSION,
-    angularBodyProfiles,
+    rim: {
+      version: 1,
+      offset,
+      tilt: { x: 0, z: 0 },
+      scale: { x: 1, z: 1 },
+      influence: legacy.lean.amount > 0 ? "wholeBody" : "upperBody",
+      sculptPoints: [],
+      compatibility: legacy.lean.amount > 0 ? "legacyLean" : "none",
+    },
   });
 }
 
@@ -595,8 +744,10 @@ export function migrateVaseDesign(value: unknown): VaseDesign {
     "schemaVersion" in value &&
     value.schemaVersion === 1
   ) {
-    return phaseFourToPhaseFive(
-      phaseThreeToPhaseFour(phaseTwoToPhaseThree(phaseOneToPhaseTwo(value))),
+    return phaseFiveToPhaseSix(
+      phaseFourToPhaseFive(
+        phaseThreeToPhaseFour(phaseTwoToPhaseThree(phaseOneToPhaseTwo(value))),
+      ),
     );
   }
   if (
@@ -605,8 +756,8 @@ export function migrateVaseDesign(value: unknown): VaseDesign {
     "schemaVersion" in value &&
     value.schemaVersion === 2
   ) {
-    return phaseFourToPhaseFive(
-      phaseThreeToPhaseFour(phaseTwoToPhaseThree(value)),
+    return phaseFiveToPhaseSix(
+      phaseFourToPhaseFive(phaseThreeToPhaseFour(phaseTwoToPhaseThree(value))),
     );
   }
   if (
@@ -615,9 +766,19 @@ export function migrateVaseDesign(value: unknown): VaseDesign {
     "schemaVersion" in value &&
     value.schemaVersion === 3
   ) {
-    return phaseFourToPhaseFive(phaseThreeToPhaseFour(value));
+    return phaseFiveToPhaseSix(
+      phaseFourToPhaseFive(phaseThreeToPhaseFour(value)),
+    );
   }
-  return phaseFourToPhaseFive(value);
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "schemaVersion" in value &&
+    value.schemaVersion === 4
+  ) {
+    return phaseFiveToPhaseSix(phaseFourToPhaseFive(value));
+  }
+  return phaseFiveToPhaseSix(value);
 }
 
 export function parseVaseDesign(value: unknown): VaseDesign {
@@ -628,7 +789,8 @@ export function parseVaseDesign(value: unknown): VaseDesign {
     (value.schemaVersion === 1 ||
       value.schemaVersion === 2 ||
       value.schemaVersion === 3 ||
-      value.schemaVersion === 4)
+      value.schemaVersion === 4 ||
+      value.schemaVersion === 5)
   ) {
     return migrateVaseDesign(value);
   }

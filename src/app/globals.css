@@ -559,6 +559,125 @@ textarea:focus-visible {
   z-index: 15;
 }
 
+.rim-link-toggle {
+  margin-top: 0.75rem;
+  display: flex;
+  width: 100%;
+  min-height: 2.75rem;
+  align-items: center;
+  justify-content: space-between;
+  border: 1px solid #d7dddd;
+  border-radius: 0.75rem;
+  background: #fbfcfa;
+  padding: 0.65rem 0.75rem;
+  color: #566164;
+  font-size: 0.65rem;
+}
+
+.rim-link-toggle span {
+  border-radius: 999px;
+  background: #e2e9e9;
+  padding: 0.25rem 0.5rem;
+  color: #6f7c7f;
+  font-size: 0.55rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.rim-link-toggle.active {
+  border-color: #88aeb9;
+  background: #eef6f7;
+  color: #2f4c55;
+}
+
+.rim-link-toggle.active span {
+  background: #5f95a4;
+  color: white;
+}
+
+.rim-reset-actions {
+  display: grid;
+  gap: 0.45rem;
+  margin-top: 1rem;
+}
+
+.rim-reset-actions button,
+.rim-advanced summary {
+  min-height: 2.5rem;
+  border: 1px solid #d8dddd;
+  border-radius: 0.7rem;
+  background: #fbfcfa;
+  padding: 0.55rem 0.7rem;
+  color: #667173;
+  font-size: 0.62rem;
+  cursor: pointer;
+}
+
+.rim-reset-actions button:hover,
+.rim-advanced summary:hover {
+  border-color: #9eb5bb;
+  color: #2e4147;
+}
+
+.rim-advanced {
+  margin-top: 0.55rem;
+}
+
+.rim-advanced summary {
+  display: flex;
+  align-items: center;
+}
+
+.rim-conversion-dialog {
+  margin: 0 1.25rem 1.25rem;
+}
+
+.rim-sculpt-editor {
+  align-items: center;
+}
+
+.rim-editor-readout {
+  display: grid;
+  min-width: 10rem;
+  gap: 0.25rem;
+  border-left: 1px solid #dce1df;
+  padding-left: 1.25rem;
+  color: #788284;
+  font-size: 0.62rem;
+}
+
+.rim-editor-readout strong {
+  color: #2f3c40;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem;
+}
+
+.rim-point-controls {
+  display: grid;
+  min-width: 15rem;
+  grid-template-columns: minmax(7rem, 1fr) minmax(7rem, 1fr);
+  gap: 0.75rem 1rem;
+  border-left: 1px solid #dce1df;
+  padding-left: 1.25rem;
+}
+
+.rim-point-controls button {
+  grid-column: 1 / -1;
+  min-height: 2.4rem;
+  border: 1px solid #d8dddd;
+  border-radius: 0.7rem;
+  background: #fbfcfa;
+  color: #667173;
+  font-size: 0.62rem;
+}
+
+.rim-point-controls > p {
+  grid-column: 1 / -1;
+  color: #788284;
+  font-size: 0.65rem;
+}
+
 .gradient-options {
   display: grid;
   gap: 6px;
@@ -1130,6 +1249,14 @@ textarea:focus-visible {
 
 .viewport-shell.tool-profile canvas {
   cursor: default;
+}
+
+.viewport-shell.tool-rim canvas {
+  cursor: grab;
+}
+
+.viewport-shell.tool-rim canvas:active {
+  cursor: grabbing;
 }
 
 .viewport-badge {
@@ -1738,8 +1865,10 @@ textarea:focus-visible {
     border-bottom: 1px solid var(--studio-line);
     border-right: 0;
     max-height: none;
+    min-width: 0;
     overflow: visible;
     order: 1;
+    width: 100%;
   }
 
   .right-panel {
@@ -1750,6 +1879,7 @@ textarea:focus-visible {
     grid-template-rows: 520px auto;
     min-height: 720px;
     order: 2;
+    width: 100%;
   }
 
   .viewport-shell {

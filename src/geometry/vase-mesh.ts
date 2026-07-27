@@ -13,6 +13,14 @@ import type {
   MeshGenerationOptions,
   VaseMeshData,
 } from "./mesh-types";
+import {
+  createSpineFrames,
+  framePoint,
+  rimInfluenceStrength,
+  rotateFrame,
+  sampleRimSculptOffset,
+  type SpineFrame,
+} from "./rim-spine";
 
 const EPSILON = 0.001;
 
@@ -117,14 +125,12 @@ export function sampleProfile(
 
   const taperScale = Math.max(0.55, 1 + design.taper.amount * t);
   const bodyScale = sampleBodyProfileScale(design.bodyProfile, t);
-  const leanRadians = (design.lean.direction * Math.PI) / 180;
-  const leanAmount = design.lean.amount * smoothstep(t);
   return {
     radiusX: bodyScale * taperScale,
     radiusY:
       bodyScale * (design.crossSection === "oval" ? 0.76 : 1) * taperScale,
-    centerX: sample.centerX + Math.cos(leanRadians) * leanAmount,
-    centerY: sample.centerY + Math.sin(leanRadians) * leanAmount,
+    centerX: sample.centerX,
+    centerY: sample.centerY,
     rotation:
       sample.rotation +
       design.twist.amount * transformInfluence(t, design.twist.influence),
@@ -228,6 +234,14 @@ export function getMinimumCrossSectionRadius(
 ): number {
   const profile = sampleProfile(design, normalizedHeight);
   const scale = baseScale(design, normalizedHeight);
+  const rimStrength = rimInfluenceStrength(
+    normalizedHeight,
+    design.rim.influence,
+  );
+  const rimScaleMinimum = Math.min(
+    interpolate(1, design.rim.scale.x, rimStrength),
+    interpolate(1, design.rim.scale.z, rimStrength),
+  );
   const independentMinimum =
     design.mode === "freeform" && design.profileSymmetry === "independent"
       ? Math.min(
@@ -246,6 +260,7 @@ export function getMinimumCrossSectionRadius(
       minimum = Math.min(
         minimum,
         profile.radiusX *
+          rimScaleMinimum *
           independentMinimum *
           scale *
           sampleCustomCrossSectionRadius(
@@ -258,7 +273,10 @@ export function getMinimumCrossSectionRadius(
   }
   return Math.max(
     EPSILON,
-    Math.min(profile.radiusX, profile.radiusY) * scale * independentMinimum -
+    Math.min(profile.radiusX, profile.radiusY) *
+      rimScaleMinimum *
+      scale *
+      independentMinimum -
       inset,
   );
 }
@@ -332,17 +350,33 @@ export function sampleSurfaceOffset(
   return (0.5 + 0.5 * Math.sin(phase)) * depth;
 }
 
+/**
+ * Deterministic printable-geometry order:
+ * 1. starting cross-section and Body Profile / angular Independent Sides;
+ * 2. taper and base shaping;
+ * 3. rim Resize through the selected vertical influence;
+ * 4. ring-local detail, printable rim style, and printable surface pattern;
+ * 5. periodic rim-local Sculpt offsets (shared by the outer and inner lip);
+ * 6. transported spine frame placement plus intentional Twist;
+ * 7. local-frame wall inset for the inner shell.
+ */
 function sectionPoint(
   design: VaseDesign,
   normalizedHeight: number,
   angle: number,
   inset: number,
-  physicalHeight = normalizedHeight * design.height,
   sampledProfile?: ProfileSample,
   customRadiusScale?: number,
+  sampledFrame?: SpineFrame,
 ): CrossSectionPoint {
   const profile = sampledProfile ?? sampleProfile(design, normalizedHeight);
   const scale = baseScale(design, normalizedHeight);
+  const rimTransformStrength = rimInfluenceStrength(
+    normalizedHeight,
+    design.rim.influence,
+  );
+  const rimScaleX = interpolate(1, design.rim.scale.x, rimTransformStrength);
+  const rimScaleZ = interpolate(1, design.rim.scale.z, rimTransformStrength);
   const sharedScale = Math.max(
     EPSILON,
     sampleBodyProfileScale(design.bodyProfile, normalizedHeight),
@@ -351,11 +385,11 @@ function sectionPoint(
     sampleProfileScaleAtAngle(design, normalizedHeight, angle) / sharedScale;
   const baseRadiusX = Math.max(
     EPSILON,
-    profile.radiusX * scale * asymmetricScale,
+    profile.radiusX * scale * asymmetricScale * rimScaleX,
   );
   const baseRadiusY = Math.max(
     EPSILON,
-    profile.radiusY * scale * asymmetricScale,
+    profile.radiusY * scale * asymmetricScale * rimScaleZ,
   );
   const localOffset = sampleLocalOffset(design, normalizedHeight, angle);
   const patternOffset =
@@ -384,19 +418,41 @@ function sectionPoint(
     radialOffset,
     customRadiusScale,
   );
-  const rotation = (profile.rotation * Math.PI) / 180;
-  const cosine = Math.cos(rotation);
-  const sine = Math.sin(rotation);
   const wavyHeight =
     design.rimStyle === "wavy"
       ? Math.sin(angle * 3) * 3 * rimStrength(normalizedHeight)
       : 0;
+  const rimSculpt = sampleRimSculptOffset(design, normalizedHeight, angle);
 
-  return {
-    x: local.x * cosine - local.z * sine + profile.centerX,
-    y: physicalHeight + wavyHeight,
-    z: local.x * sine + local.z * cosine + profile.centerY,
-  };
+  const frame = rotateFrame(
+    sampledFrame ?? createSpineFrames(design, [normalizedHeight])[0],
+    profile.rotation,
+  );
+  if (design.rim.compatibility === "legacyLean") {
+    return framePoint(
+      frame,
+      {
+        x: local.x + rimSculpt.x,
+        y: wavyHeight + rimSculpt.y,
+        z: local.z + rimSculpt.z,
+      },
+      { x: profile.centerX, z: profile.centerY },
+    );
+  }
+  return framePoint(frame, {
+    x: local.x + profile.centerX + rimSculpt.x,
+    y: wavyHeight + rimSculpt.y,
+    z: local.z + profile.centerY + rimSculpt.z,
+  });
+}
+
+export function getCrossSectionPoint(
+  design: VaseDesign,
+  normalizedHeight: number,
+  angle: number,
+  inset = 0,
+): CrossSectionPoint {
+  return sectionPoint(design, normalizedHeight, angle, inset);
 }
 
 export function getCrossSectionPoints(
@@ -406,9 +462,20 @@ export function getCrossSectionPoints(
   inset = 0,
 ): CrossSectionPoint[] {
   const points: CrossSectionPoint[] = [];
+  const frame = createSpineFrames(design, [normalizedHeight])[0];
   for (let segment = 0; segment <= radialSegments; segment += 1) {
     const angle = (segment / radialSegments) * Math.PI * 2;
-    points.push(sectionPoint(design, normalizedHeight, angle, inset));
+    points.push(
+      sectionPoint(
+        design,
+        normalizedHeight,
+        angle,
+        inset,
+        undefined,
+        undefined,
+        frame,
+      ),
+    );
   }
   return points;
 }
@@ -544,6 +611,18 @@ export function generateVaseMesh(
   const indices: number[] = [];
   const outerRows: number[][] = [];
   const innerRows: number[][] = [];
+  const outerHeights = Array.from(
+    { length: heightSegments + 1 },
+    (_, row) => row / heightSegments,
+  );
+  const innerHeights = Array.from({ length: heightSegments + 1 }, (_, row) => {
+    const physicalHeight =
+      design.baseThickness +
+      (design.height - design.baseThickness) * (row / heightSegments);
+    return physicalHeight / design.height;
+  });
+  const outerFrames = createSpineFrames(design, outerHeights);
+  const innerFrames = createSpineFrames(design, innerHeights);
   const customRadiusSamples =
     design.crossSection === "custom"
       ? Array.from({ length: radialSegments }, (_, segment) =>
@@ -555,7 +634,7 @@ export function generateVaseMesh(
       : [];
 
   for (let row = 0; row <= heightSegments; row += 1) {
-    const normalizedHeight = row / heightSegments;
+    const normalizedHeight = outerHeights[row];
     const profile = sampleProfile(design, normalizedHeight);
     const vertices: number[] = [];
     for (let segment = 0; segment < radialSegments; segment += 1) {
@@ -567,9 +646,9 @@ export function generateVaseMesh(
             normalizedHeight,
             (segment / radialSegments) * Math.PI * 2,
             0,
-            undefined,
             profile,
             customRadiusSamples[segment],
+            outerFrames[row],
           ),
         ),
       );
@@ -578,10 +657,7 @@ export function generateVaseMesh(
   }
 
   for (let row = 0; row <= heightSegments; row += 1) {
-    const physicalHeight =
-      design.baseThickness +
-      (design.height - design.baseThickness) * (row / heightSegments);
-    const normalizedHeight = physicalHeight / design.height;
+    const normalizedHeight = innerHeights[row];
     const profile = sampleProfile(design, normalizedHeight);
     const vertices: number[] = [];
     for (let segment = 0; segment < radialSegments; segment += 1) {
@@ -593,9 +669,9 @@ export function generateVaseMesh(
             normalizedHeight,
             (segment / radialSegments) * Math.PI * 2,
             design.wallThickness,
-            physicalHeight,
             profile,
             customRadiusSamples[segment],
+            innerFrames[row],
           ),
         ),
       );
@@ -639,11 +715,20 @@ export function generateVaseMesh(
     design,
     design.baseThickness / design.height,
   );
-  const floorCenter = appendPoint(positions, {
-    x: floorProfile.centerX,
-    y: design.baseThickness,
-    z: floorProfile.centerY,
-  });
+  const floorFrame = rotateFrame(innerFrames[0], floorProfile.rotation);
+  const floorPoint =
+    design.rim.compatibility === "legacyLean"
+      ? framePoint(
+          floorFrame,
+          { x: 0, y: 0, z: 0 },
+          { x: floorProfile.centerX, z: floorProfile.centerY },
+        )
+      : framePoint(floorFrame, {
+          x: floorProfile.centerX,
+          y: 0,
+          z: floorProfile.centerY,
+        });
+  const floorCenter = appendPoint(positions, floorPoint);
   const outerBottom = outerRows[0];
   const innerBottom = innerRows[0];
   for (let segment = 0; segment < radialSegments; segment += 1) {

@@ -3,8 +3,16 @@ import {
   sampleCustomCrossSectionRadius,
 } from "@/domain/parametric-curves";
 import type { VaseDesign } from "@/domain/vase-design";
-import { getMinimumCrossSectionRadius } from "@/geometry/vase-mesh";
+import {
+  getCrossSectionPoints,
+  getMinimumCrossSectionRadius,
+} from "@/geometry/vase-mesh";
 import type { VaseMeshData } from "@/geometry/mesh-types";
+import {
+  createSpineFrames,
+  rimNormal,
+  sampleBodySpine,
+} from "@/geometry/rim-spine";
 
 export type PrintStatus =
   "Print Ready" | "Warning — Adjusted for Printing" | "Cannot Apply";
@@ -32,6 +40,9 @@ export const PRINT_LIMITS = {
   maximumLocalIndentation: 9,
   maximumNearbyProfileChange: 24,
   maximumConcavityRatio: 2.6,
+  maximumRecommendedTilt: 30,
+  maximumRimOffsetRatio: 0.72,
+  maximumTangentChange: 0.22,
 } as const;
 
 function message(
@@ -93,6 +104,145 @@ function customSectionSelfIntersects(design: VaseDesign): boolean {
     }
   }
   return false;
+}
+
+function contourSelfIntersects(samples: Point2[]): boolean {
+  for (let first = 0; first < samples.length; first += 1) {
+    const firstNext = (first + 1) % samples.length;
+    for (let second = first + 2; second < samples.length; second += 1) {
+      const secondNext = (second + 1) % samples.length;
+      if (first === secondNext || firstNext === second) continue;
+      if (
+        segmentsIntersect(
+          samples[first],
+          samples[firstNext],
+          samples[second],
+          samples[secondNext],
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function validateRimSculpt(
+  design: VaseDesign,
+  messages: ValidationMessage[],
+): void {
+  const frame = createSpineFrames(design, [1])[0];
+  const outer = getCrossSectionPoints(design, 1, 96).slice(0, -1);
+  const inner = getCrossSectionPoints(
+    design,
+    1,
+    96,
+    design.wallThickness,
+  ).slice(0, -1);
+  const project = (point: { x: number; y: number; z: number }): Point2 => {
+    const delta = {
+      x: point.x - frame.point.x,
+      y: point.y - frame.point.y,
+      z: point.z - frame.point.z,
+    };
+    return {
+      x:
+        delta.x * frame.xAxis.x +
+        delta.y * frame.xAxis.y +
+        delta.z * frame.xAxis.z,
+      y:
+        delta.x * frame.zAxis.x +
+        delta.y * frame.zAxis.y +
+        delta.z * frame.zAxis.z,
+    };
+  };
+  const outerProjected = outer.map(project);
+  const innerProjected = inner.map(project);
+  if (
+    contourSelfIntersects(outerProjected) ||
+    contourSelfIntersects(innerProjected)
+  ) {
+    message(
+      messages,
+      "rim-contour-self-intersection",
+      "error",
+      "Soften the rim points so the opening no longer overlaps itself.",
+    );
+  }
+
+  const minimumBand = Math.min(
+    ...outer.map((point, index) =>
+      Math.hypot(
+        point.x - inner[index].x,
+        point.y - inner[index].y,
+        point.z - inner[index].z,
+      ),
+    ),
+  );
+  if (minimumBand < design.wallThickness * 0.72) {
+    message(
+      messages,
+      "rim-band-folded",
+      "error",
+      "The rim band folded too tightly to preserve printable wall thickness.",
+    );
+  } else if (minimumBand < PRINT_LIMITS.minimumWallThickness) {
+    message(
+      messages,
+      "rim-wall-thin",
+      "error",
+      "Increase the rim wall thickness or soften the opening shape.",
+    );
+  }
+
+  const centroid = innerProjected.reduce(
+    (sum, point) => ({ x: sum.x + point.x, y: sum.y + point.y }),
+    { x: 0, y: 0 },
+  );
+  centroid.x /= innerProjected.length;
+  centroid.y /= innerProjected.length;
+  const minimumOpeningRadius = Math.min(
+    ...innerProjected.map((point) =>
+      Math.hypot(point.x - centroid.x, point.y - centroid.y),
+    ),
+  );
+  if (minimumOpeningRadius * 2 < PRINT_LIMITS.minimumOpeningWidth) {
+    message(
+      messages,
+      "rim-opening-collapse",
+      "error",
+      "Widen or soften the sculpted rim so the inner opening stays printable.",
+    );
+  }
+
+  const topHeights = outer.map(
+    (point) =>
+      (point.x - frame.point.x) * frame.tangent.x +
+      (point.y - frame.point.y) * frame.tangent.y +
+      (point.z - frame.point.z) * frame.tangent.z,
+  );
+  if (Math.max(...topHeights) - Math.min(...topHeights) > 34) {
+    message(
+      messages,
+      "extreme-wavy-rim",
+      "warning",
+      "The rim height changes sharply; inspect the overhang before printing.",
+    );
+  }
+
+  if (
+    design.rim.sculptPoints.some(
+      (point) =>
+        Math.hypot(point.offset.x, point.offset.y, point.offset.z) > 28,
+    )
+  ) {
+    message(
+      messages,
+      "extreme-rim-sculpt",
+      "warning",
+      "One rim point is close to the safe local deformation limit.",
+    );
+  }
 }
 
 function validateBodyProfile(
@@ -388,6 +538,7 @@ export function validatePrint(
 
   validateBodyProfile(design, messages);
   validateCustomCrossSection(design, messages);
+  validateRimSculpt(design, messages);
 
   const openingWidth =
     getMinimumCrossSectionRadius(design, 1) * 2 - design.wallThickness * 2;
@@ -479,20 +630,81 @@ export function validatePrint(
   }
 
   const baseRadius = getMinimumCrossSectionRadius(design, 0);
-  if (design.lean.amount > baseRadius * 0.72) {
+  const rimOffset = Math.hypot(design.rim.offset.x, design.rim.offset.z);
+  if (rimOffset > baseRadius * PRINT_LIMITS.maximumRimOffsetRatio) {
     message(
       messages,
       "excessive-lean",
       "error",
       "Reduce the lean so the center of mass stays over the base.",
     );
-  } else if (design.lean.amount > baseRadius * 0.42) {
+  } else if (rimOffset > baseRadius * 0.42) {
     message(
       messages,
       "excessive-lean",
       "warning",
       "The lean is close to the stable printing limit.",
     );
+  }
+
+  const tiltMagnitude = Math.hypot(design.rim.tilt.x, design.rim.tilt.z);
+  if (tiltMagnitude > PRINT_LIMITS.maximumRecommendedTilt) {
+    message(
+      messages,
+      "extreme-rim-tilt",
+      "warning",
+      "The opening tilt is close to the safe overhang and wall-folding limit.",
+    );
+  }
+  if (Math.abs(design.rim.offset.y) > design.height * 0.12) {
+    message(
+      messages,
+      "extreme-rim-height",
+      "warning",
+      "The opening height shift creates a steep transition near the rim.",
+    );
+  }
+
+  const requestedNormal = rimNormal(design);
+  const topTangent = sampleBodySpine(design, 1).tangent;
+  if (
+    requestedNormal.x * topTangent.x +
+      requestedNormal.y * topTangent.y +
+      requestedNormal.z * topTangent.z <
+    0.999
+  ) {
+    message(
+      messages,
+      "rim-frame-mismatch",
+      "error",
+      "The body could not reach the requested rim orientation safely.",
+    );
+  }
+
+  let previousTangent = sampleBodySpine(design, 0).tangent;
+  for (let index = 1; index <= 64; index += 1) {
+    const tangent = sampleBodySpine(design, index / 64).tangent;
+    const change = Math.acos(
+      Math.min(
+        1,
+        Math.max(
+          -1,
+          previousTangent.x * tangent.x +
+            previousTangent.y * tangent.y +
+            previousTangent.z * tangent.z,
+        ),
+      ),
+    );
+    if (change > PRINT_LIMITS.maximumTangentChange) {
+      message(
+        messages,
+        "extreme-spine-curvature",
+        "warning",
+        "Soften the rim move or tilt to reduce the sharp upper-body bend.",
+      );
+      break;
+    }
+    previousTangent = tangent;
   }
 
   const widestRadius = Math.max(

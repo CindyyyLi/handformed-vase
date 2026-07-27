@@ -11,6 +11,7 @@ import {
   getMinimumCrossSectionRadius,
 } from "@/geometry/vase-mesh";
 import type { PrintValidationResult } from "@/validation/print-validation";
+import { RIM_INFLUENCE_PARAMETERS } from "@/geometry/rim-spine";
 import { useMemo, useState } from "react";
 import {
   OptionCards,
@@ -23,7 +24,8 @@ import { CrossSectionEditor } from "./CrossSectionEditor";
 import { ReviewPurchase } from "./ReviewPurchase";
 import type { StudioStep } from "./StudioHeader";
 
-export type ShapeTool = "profile" | "point";
+export type ShapeTool = "profile" | "point" | "rim";
+export type RimMode = "move" | "tilt" | "resize" | "sculpt";
 
 interface StepPanelProps {
   step: StudioStep;
@@ -33,6 +35,10 @@ interface StepPanelProps {
   emit: (command: EditorCommand) => void;
   onPreview: (command: DesignCommand | null) => void;
   onShapeToolChange: (tool: ShapeTool) => void;
+  rimMode: RimMode;
+  onRimModeChange: (mode: RimMode) => void;
+  linkRimProportions: boolean;
+  onLinkRimProportionsChange: (linked: boolean) => void;
   profileSide: BodyProfileSide;
   profileAzimuth: number;
   onProfileSideChange: (side: BodyProfileSide) => void;
@@ -253,6 +259,10 @@ function ShapePanel({
   profileSide,
   profileAzimuth,
   onProfileSideChange,
+  rimMode,
+  onRimModeChange,
+  linkRimProportions,
+  onLinkRimProportionsChange,
 }: Pick<
   StepPanelProps,
   | "design"
@@ -262,14 +272,25 @@ function ShapePanel({
   | "profileSide"
   | "profileAzimuth"
   | "onProfileSideChange"
+  | "rimMode"
+  | "onRimModeChange"
+  | "linkRimProportions"
+  | "onLinkRimProportionsChange"
 >) {
   const [showMerge, setShowMerge] = useState(false);
+  const [rimConversion, setRimConversion] = useState<
+    "sculpt" | "unlinkedResize" | null
+  >(null);
   const tools =
     design.mode === "wheel"
-      ? ([{ value: "profile", label: "Body Profile" }] as const)
+      ? ([
+          { value: "profile", label: "Body Profile" },
+          { value: "rim", label: "Rim Sculpt" },
+        ] as const)
       : ([
           { value: "profile", label: "Body Profile" },
           { value: "point", label: "Local Detail" },
+          { value: "rim", label: "Rim Sculpt" },
         ] as const);
   return (
     <>
@@ -285,7 +306,9 @@ function ShapePanel({
           <ToolNote>
             {shapeTool === "point"
               ? "The existing 16-sector local deformation tool remains available for Freeform surface shaping."
-              : "Orbit to any side angle, choose Edit This View, then pull the visible outline or click it to add a control point."}
+              : shapeTool === "rim"
+                ? "Orbit to the angle you want, choose Edit This View, then manipulate the opening directly."
+                : "Orbit to any side angle, choose Edit This View, then pull the visible outline or click it to add a control point."}
           </ToolNote>
         </div>
       </PanelSection>
@@ -371,6 +394,226 @@ function ShapePanel({
             </div>
           ) : null}
         </PanelSection>
+      ) : null}
+
+      {shapeTool === "rim" ? (
+        <>
+          <PanelSection eyebrow="Shape · Rim Sculpt" title="Shape the opening">
+            <SegmentedControl
+              label="Rim mode"
+              options={[
+                { value: "move", label: "Move" },
+                { value: "tilt", label: "Tilt" },
+                { value: "resize", label: "Resize" },
+                { value: "sculpt", label: "Sculpt" },
+              ]}
+              value={rimMode}
+              onChange={(mode) => {
+                if (mode === "sculpt" && design.mode === "wheel") {
+                  setRimConversion("sculpt");
+                } else {
+                  onRimModeChange(mode);
+                }
+              }}
+              testIdPrefix="rim-mode"
+            />
+            <p className="mt-3 text-[10px] leading-relaxed text-[#7b8485]">
+              {rimMode === "move"
+                ? "Drag the center handle in the current editing plane. The base remains fixed."
+                : rimMode === "tilt"
+                  ? "Drag the orange normal handle to orient the opening and bend the upper wall into it."
+                  : rimMode === "resize"
+                    ? "Drag the rim outline handles in its tilted local plane."
+                    : "Select a rim point, then pull it in the current editing plane."}
+            </p>
+            {rimMode === "resize" ? (
+              <button
+                aria-pressed={linkRimProportions}
+                className={`rim-link-toggle ${linkRimProportions ? "active" : ""}`}
+                data-testid="rim-link-proportions"
+                onClick={() => {
+                  if (design.mode === "wheel" && linkRimProportions) {
+                    setRimConversion("unlinkedResize");
+                  } else {
+                    onLinkRimProportionsChange(!linkRimProportions);
+                  }
+                }}
+                type="button"
+              >
+                <span>{linkRimProportions ? "Linked" : "Unlinked"}</span>
+                Link Proportions
+              </button>
+            ) : null}
+          </PanelSection>
+
+          <PanelSection eyebrow="Shape · Influence" title="How much follows">
+            <SegmentedControl
+              label="Rim influence"
+              options={(["neck", "upperBody", "wholeBody"] as const).map(
+                (value) => ({
+                  value,
+                  label: RIM_INFLUENCE_PARAMETERS[value].label,
+                }),
+              )}
+              value={design.rim.influence}
+              onChange={(influence) =>
+                emit({ type: "SET_RIM_INFLUENCE", influence })
+              }
+              testIdPrefix="rim-influence"
+            />
+            <div className="rim-reset-actions">
+              <button
+                onClick={() => emit({ type: "RESET_RIM_MODE", mode: rimMode })}
+                type="button"
+              >
+                Reset Current Rim Mode
+              </button>
+              <button
+                onClick={() => emit({ type: "RESET_ALL_RIM_CHANGES" })}
+                type="button"
+              >
+                Reset All Rim Changes
+              </button>
+            </div>
+            <details className="rim-advanced">
+              <summary>Advanced</summary>
+              <div className="space-y-5 pt-4">
+                {rimMode === "move" ? (
+                  <>
+                    <RangeControl
+                      label="Rim X"
+                      max={65}
+                      min={-65}
+                      onChange={(x) =>
+                        emit({ type: "SET_RIM_MOVE", offset: { x } })
+                      }
+                      step={1}
+                      unit=" mm"
+                      value={design.rim.offset.x}
+                    />
+                    <RangeControl
+                      label="Rim height offset"
+                      max={35}
+                      min={-35}
+                      onChange={(y) =>
+                        emit({ type: "SET_RIM_MOVE", offset: { y } })
+                      }
+                      step={1}
+                      unit=" mm"
+                      value={design.rim.offset.y}
+                    />
+                    <RangeControl
+                      label="Rim Z"
+                      max={65}
+                      min={-65}
+                      onChange={(z) =>
+                        emit({ type: "SET_RIM_MOVE", offset: { z } })
+                      }
+                      step={1}
+                      unit=" mm"
+                      value={design.rim.offset.z}
+                    />
+                  </>
+                ) : rimMode === "tilt" ? (
+                  <>
+                    <RangeControl
+                      label="Tilt X"
+                      max={42}
+                      min={-42}
+                      onChange={(x) =>
+                        emit({ type: "SET_RIM_TILT", tilt: { x } })
+                      }
+                      step={1}
+                      unit="°"
+                      value={design.rim.tilt.x}
+                    />
+                    <RangeControl
+                      label="Tilt Z"
+                      max={42}
+                      min={-42}
+                      onChange={(z) =>
+                        emit({ type: "SET_RIM_TILT", tilt: { z } })
+                      }
+                      step={1}
+                      unit="°"
+                      value={design.rim.tilt.z}
+                    />
+                  </>
+                ) : rimMode === "resize" ? (
+                  <>
+                    <RangeControl
+                      label={
+                        linkRimProportions ? "Opening scale" : "Opening width"
+                      }
+                      max={1.8}
+                      min={0.4}
+                      onChange={(scaleX) =>
+                        emit({
+                          type: "SET_RIM_RESIZE",
+                          scaleX,
+                          linked: linkRimProportions,
+                        })
+                      }
+                      step={0.01}
+                      formatValue={(value) => `${Math.round(value * 100)}%`}
+                      value={design.rim.scale.x}
+                    />
+                    {!linkRimProportions ? (
+                      <RangeControl
+                        label="Opening depth"
+                        max={1.8}
+                        min={0.4}
+                        onChange={(scaleZ) =>
+                          emit({
+                            type: "SET_RIM_RESIZE",
+                            scaleZ,
+                            linked: false,
+                          })
+                        }
+                        step={0.01}
+                        formatValue={(value) => `${Math.round(value * 100)}%`}
+                        value={design.rim.scale.z}
+                      />
+                    ) : null}
+                  </>
+                ) : (
+                  <ToolNote>
+                    Select a local point in the viewport. Precise point falloff
+                    controls appear in the Sculpt editor below the vase.
+                  </ToolNote>
+                )}
+              </div>
+            </details>
+          </PanelSection>
+          {rimConversion ? (
+            <div
+              className="profile-merge rim-conversion-dialog"
+              role="dialog"
+              aria-label="Convert Wheel vase to Freeform"
+            >
+              <strong>This rim edit needs Freeform</strong>
+              <p>
+                Local Sculpt and unlinked width/depth changes break rotational
+                symmetry. The current visible shape will be preserved.
+              </p>
+              <button
+                autoFocus
+                onClick={() => {
+                  emit({ type: "SET_MODE", mode: "freeform" });
+                  if (rimConversion === "sculpt") onRimModeChange("sculpt");
+                  else onLinkRimProportionsChange(false);
+                  setRimConversion(null);
+                }}
+                type="button"
+              >
+                Convert to Freeform
+              </button>
+              <button onClick={() => setRimConversion(null)} type="button">
+                Cancel
+              </button>
+            </div>
+          ) : null}
+        </>
       ) : null}
 
       <PanelSection eyebrow="Shape · Safety" title="Print-aware editing">
