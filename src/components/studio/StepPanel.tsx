@@ -26,6 +26,7 @@ import type { StudioStep } from "./StudioHeader";
 
 export type ShapeTool = "profile" | "point" | "rim";
 export type RimMode = "move" | "tilt" | "resize" | "sculpt";
+export type TransformTool = "twist" | "lean" | "taper";
 
 interface StepPanelProps {
   step: StudioStep;
@@ -35,6 +36,8 @@ interface StepPanelProps {
   emit: (command: EditorCommand) => void;
   onPreview: (command: DesignCommand | null) => void;
   onShapeToolChange: (tool: ShapeTool) => void;
+  transformTool: TransformTool;
+  onTransformToolChange: (tool: TransformTool) => void;
   rimMode: RimMode;
   onRimModeChange: (mode: RimMode) => void;
   linkRimProportions: boolean;
@@ -176,15 +179,21 @@ function BasePanel({
             {(
               [
                 ["round", "Round"],
-                ["oval", "Oval"],
-                ["square", "Square"],
-                ["custom", "Draw Custom"],
+                ["square", "Rectangle"],
+                ["triangle", "Triangle"],
+                ["custom", "Freeform"],
               ] as const
             ).map(([value, label]) => (
               <button
-                aria-pressed={design.crossSection === value}
+                aria-pressed={
+                  design.crossSection === value ||
+                  (value === "round" && design.crossSection === "oval")
+                }
                 className={`cross-section-choice ${
-                  design.crossSection === value ? "selected" : ""
+                  design.crossSection === value ||
+                  (value === "round" && design.crossSection === "oval")
+                    ? "selected"
+                    : ""
                 }`}
                 data-testid={`cross-section-${value}`}
                 key={value}
@@ -201,10 +210,54 @@ function BasePanel({
               </button>
             ))}
           </div>
-          {design.crossSection === "square" ? (
+          {design.crossSection !== "custom" ? (
+            <div className="base-proportion-controls mt-5">
+              <RangeControl
+                label="Width"
+                max={160}
+                min={55}
+                onChange={(value) =>
+                  emit({ type: "SET_BASE_PROPORTIONS", scaleX: value / 100 })
+                }
+                step={1}
+                testId="base-width"
+                unit="%"
+                value={Math.round(design.baseTransform.scale.x * 100)}
+              />
+              <RangeControl
+                label="Depth"
+                max={160}
+                min={55}
+                onChange={(value) =>
+                  emit({ type: "SET_BASE_PROPORTIONS", scaleZ: value / 100 })
+                }
+                step={1}
+                testId="base-depth"
+                unit="%"
+                value={Math.round(design.baseTransform.scale.z * 100)}
+              />
+              {design.crossSection === "square" ||
+              design.crossSection === "triangle" ? (
+                <RangeControl
+                  label="Rotation"
+                  max={180}
+                  min={-180}
+                  onChange={(rotation) =>
+                    emit({ type: "SET_BASE_PROPORTIONS", rotation })
+                  }
+                  step={1}
+                  testId="base-rotation"
+                  unit="°"
+                  value={design.baseTransform.rotation}
+                />
+              ) : null}
+            </div>
+          ) : null}
+          {design.crossSection === "square" ||
+          design.crossSection === "triangle" ? (
             <div className="mt-5">
               <RangeControl
-                label="Corner radius"
+                label="Corner softness"
                 max={24}
                 min={3}
                 onChange={(cornerRadius) =>
@@ -216,20 +269,27 @@ function BasePanel({
                 value={design.cornerRadius}
               />
               <p className="mt-2 text-[9px] leading-relaxed text-[#858d8d]">
-                Corners stay gently rounded to keep walls continuous and
+                Corners stay softly rounded so the walls remain continuous and
                 printable.
               </p>
             </div>
           ) : null}
-          {design.crossSection === "custom" ? (
-            <div className="mt-5">
-              <CrossSectionEditor
-                design={design}
-                onCommit={emit}
-                onPreview={onPreview}
-              />
-            </div>
-          ) : null}
+          <div className="mt-5">
+            <ToolNote>
+              Top View opens automatically. Shape with touch, squeeze, pull,
+              both hands, mouse, or touch controls.
+            </ToolNote>
+            {design.crossSection === "custom" ? (
+              <details className="base-precision-panel">
+                <summary>Detailed contour controls</summary>
+                <CrossSectionEditor
+                  design={design}
+                  onCommit={emit}
+                  onPreview={onPreview}
+                />
+              </details>
+            ) : null}
+          </div>
         </PanelSection>
       ) : (
         <PanelSection eyebrow="Base · Form" title="A balanced beginning">
@@ -630,85 +690,113 @@ function ShapePanel({
 function TransformPanel({
   design,
   emit,
-}: Pick<StepPanelProps, "design" | "emit">) {
+  transformTool,
+  onTransformToolChange,
+}: Pick<
+  StepPanelProps,
+  "design" | "emit" | "transformTool" | "onTransformToolChange"
+>) {
   return (
     <>
-      <PanelSection eyebrow="Transform · Twist" title="Rotate over height">
-        {design.mode === "wheel" ? (
-          <ToolNote>
-            Twist is unavailable in Wheel Mode because rotating a smooth round
-            cross-section would not change its visible form.
-          </ToolNote>
-        ) : (
+      <PanelSection eyebrow="Transform · Direct" title="Choose a handle">
+        <SegmentedControl
+          label="Transform tool"
+          onChange={onTransformToolChange}
+          options={[
+            { value: "twist", label: "Twist" },
+            { value: "lean", label: "Lean" },
+            { value: "taper", label: "Taper" },
+          ]}
+          testIdPrefix="transform-tool"
+          value={transformTool}
+        />
+        <ToolNote>
+          Drag the visible handle on the vase. Sliders below remain available
+          for precise and keyboard input.
+        </ToolNote>
+      </PanelSection>
+      {transformTool === "twist" ? (
+        <PanelSection eyebrow="Transform · Twist" title="Rotate over height">
+          {design.mode === "wheel" ? (
+            <ToolNote>
+              Twist is unavailable in Wheel Mode because rotating a smooth round
+              cross-section would not change its visible form.
+            </ToolNote>
+          ) : (
+            <div className="space-y-5">
+              <RangeControl
+                label="Twist amount"
+                max={180}
+                min={-180}
+                onChange={(amount) => emit({ type: "SET_TWIST", amount })}
+                step={1}
+                testId="twist-amount"
+                unit="°"
+                value={design.twist.amount}
+              />
+              <SegmentedControl
+                label="Twist influence"
+                options={[
+                  { value: "whole", label: "Whole" },
+                  { value: "top", label: "Top" },
+                  { value: "middle", label: "Middle" },
+                ]}
+                value={design.twist.influence}
+                onChange={(influence) => emit({ type: "SET_TWIST", influence })}
+                testIdPrefix="twist-influence"
+              />
+            </div>
+          )}
+        </PanelSection>
+      ) : null}
+
+      {transformTool === "lean" ? (
+        <PanelSection eyebrow="Transform · Lean" title="Shift the centerline">
           <div className="space-y-5">
             <RangeControl
-              label="Twist amount"
+              label="Lean amount"
+              max={40}
+              min={0}
+              onChange={(amount) => emit({ type: "SET_LEAN", amount })}
+              step={1}
+              testId="lean-amount"
+              unit=" mm"
+              value={design.lean.amount}
+            />
+            <RangeControl
+              label="Lean direction"
               max={180}
               min={-180}
-              onChange={(amount) => emit({ type: "SET_TWIST", amount })}
-              step={1}
-              testId="twist-amount"
+              onChange={(direction) => emit({ type: "SET_LEAN", direction })}
+              step={5}
+              testId="lean-direction"
               unit="°"
-              value={design.twist.amount}
-            />
-            <SegmentedControl
-              label="Twist influence"
-              options={[
-                { value: "whole", label: "Whole" },
-                { value: "top", label: "Top" },
-                { value: "middle", label: "Middle" },
-              ]}
-              value={design.twist.influence}
-              onChange={(influence) => emit({ type: "SET_TWIST", influence })}
-              testIdPrefix="twist-influence"
+              value={design.lean.direction}
             />
           </div>
-        )}
-      </PanelSection>
+        </PanelSection>
+      ) : null}
 
-      <PanelSection eyebrow="Transform · Lean" title="Shift the centerline">
-        <div className="space-y-5">
+      {transformTool === "taper" ? (
+        <PanelSection eyebrow="Transform · Taper" title="Widen or narrow">
           <RangeControl
-            label="Lean amount"
-            max={40}
-            min={0}
-            onChange={(amount) => emit({ type: "SET_LEAN", amount })}
-            step={1}
-            testId="lean-amount"
-            unit=" mm"
-            value={design.lean.amount}
+            label="Top taper"
+            max={0.4}
+            min={-0.4}
+            onChange={(amount) => emit({ type: "SET_TAPER", amount })}
+            step={0.01}
+            testId="taper-amount"
+            formatValue={(value) =>
+              `${value > 0 ? "+" : ""}${Math.round(value * 100)}%`
+            }
+            value={design.taper.amount}
           />
-          <RangeControl
-            label="Lean direction"
-            max={180}
-            min={-180}
-            onChange={(direction) => emit({ type: "SET_LEAN", direction })}
-            step={5}
-            testId="lean-direction"
-            unit="°"
-            value={design.lean.direction}
-          />
-        </div>
-      </PanelSection>
-
-      <PanelSection eyebrow="Transform · Taper" title="Widen or narrow">
-        <RangeControl
-          label="Top taper"
-          max={0.4}
-          min={-0.4}
-          onChange={(amount) => emit({ type: "SET_TAPER", amount })}
-          step={0.01}
-          testId="taper-amount"
-          formatValue={(value) =>
-            `${value > 0 ? "+" : ""}${Math.round(value * 100)}%`
-          }
-          value={design.taper.amount}
-        />
-        <p className="mt-3 text-[9px] leading-relaxed text-[#858d8d]">
-          Negative values narrow the top; positive values widen it. The base
-          remains unchanged.
-        </p>
-      </PanelSection>
+          <p className="mt-3 text-[9px] leading-relaxed text-[#858d8d]">
+            Negative values narrow the top; positive values widen it. The base
+            remains unchanged.
+          </p>
+        </PanelSection>
+      ) : null}
     </>
   );
 }
@@ -978,8 +1066,12 @@ function ReviewPanel({
             <dt>Cross-section</dt>
             <dd>
               {design.crossSection === "custom"
-                ? "Draw Custom"
-                : titleCase(design.crossSection)}
+                ? "Freeform"
+                : design.crossSection === "square"
+                  ? "Rectangle"
+                  : design.crossSection === "oval"
+                    ? "Legacy Oval"
+                    : titleCase(design.crossSection)}
             </dd>
           </div>
           <div>

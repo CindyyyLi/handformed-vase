@@ -7,6 +7,8 @@ import {
   vaseDesignSchema,
 } from "@/domain/vase-design";
 import { describe, expect, it } from "vitest";
+import { applyDesignCommand } from "@/editor/commands";
+import { getCrossSectionPoints } from "@/geometry/vase-mesh";
 
 function phaseTwoDesign() {
   const current = createDefaultVaseDesign();
@@ -69,7 +71,7 @@ function phaseOneDesign() {
   } as const;
 }
 
-describe("VaseDesign schema v6 for Version 5", () => {
+describe("VaseDesign schema v7", () => {
   it("accepts and round-trips the current default design", () => {
     const design = createDefaultVaseDesign();
     expect(vaseDesignSchema.safeParse(design).success).toBe(true);
@@ -79,7 +81,12 @@ describe("VaseDesign schema v6 for Version 5", () => {
   it("migrates Phase 2 rings into continuous Body Profile points", () => {
     const legacy = phaseTwoDesign();
     const migrated = migrateVaseDesign(legacy);
-    expect(migrated.schemaVersion).toBe(6);
+    expect(migrated.schemaVersion).toBe(7);
+    expect(migrated.baseTransform).toEqual({
+      version: 1,
+      scale: { x: 1, z: 1 },
+      rotation: 0,
+    });
     expect(migrated.bodyProfile).toHaveLength(legacy.rings.length);
     expect(migrated.bodyProfile.map((point) => point.scale)).toEqual(
       legacy.rings.map((ring) => ring.radiusX),
@@ -99,7 +106,7 @@ describe("VaseDesign schema v6 for Version 5", () => {
   it("continues to migrate Phase 1 saves through the Phase 2 model", () => {
     const legacy = phaseOneDesign();
     const migrated = migrateVaseDesign(legacy);
-    expect(migrated.schemaVersion).toBe(6);
+    expect(migrated.schemaVersion).toBe(7);
     expect(migrated.crossSection).toBe("square");
     expect(migrated.cornerRadius).toBe(12);
     expect(migrated.rings[4].localOffsets).toHaveLength(LOCAL_SECTOR_COUNT);
@@ -115,7 +122,7 @@ describe("VaseDesign schema v6 for Version 5", () => {
   it("rejects unsupported versions and invalid stored data", () => {
     const design = createDefaultVaseDesign();
     expect(
-      vaseDesignSchema.safeParse({ ...design, schemaVersion: 7 }).success,
+      vaseDesignSchema.safeParse({ ...design, schemaVersion: 8 }).success,
     ).toBe(false);
     expect(() =>
       parseVaseDesign({ schemaVersion: 2, rings: "invalid" }),
@@ -142,7 +149,7 @@ describe("VaseDesign schema v6 for Version 5", () => {
       material: "translucentPLA",
     };
     const migrated = parseVaseDesign(legacy);
-    expect(migrated.schemaVersion).toBe(6);
+    expect(migrated.schemaVersion).toBe(7);
     expect(migrated.profileSymmetry).toBe("symmetric");
     expect(
       migrated.angularBodyProfiles.every((angularProfile) =>
@@ -177,7 +184,7 @@ describe("VaseDesign schema v6 for Version 5", () => {
       leftBodyProfile: left,
       rightBodyProfile: right,
     });
-    expect(migrated.schemaVersion).toBe(6);
+    expect(migrated.schemaVersion).toBe(7);
     expect(migrated.profileSymmetry).toBe("independent");
     expect(
       sampleAngularBodyProfileScale(migrated.angularBodyProfiles, 0.5, Math.PI),
@@ -280,5 +287,54 @@ describe("VaseDesign schema v6 for Version 5", () => {
       index === 3 ? { ...ring, centerX: 1 } : ring,
     );
     expect(vaseDesignSchema.safeParse({ ...wheel, rings }).success).toBe(false);
+  });
+
+  it("migrates Version 6 with a neutral Base transform and rejects invalid Version 7 transforms", () => {
+    const current = createDefaultVaseDesign();
+    const legacy: Record<string, unknown> = structuredClone(current);
+    delete legacy.baseTransform;
+    legacy.schemaVersion = 6;
+    const migrated = parseVaseDesign(legacy);
+    expect(migrated.baseTransform).toEqual({
+      version: 1,
+      scale: { x: 1, z: 1 },
+      rotation: 0,
+    });
+    expect(
+      vaseDesignSchema.safeParse({
+        ...migrated,
+        baseTransform: {
+          ...migrated.baseTransform,
+          scale: { x: Number.NaN, z: 1 },
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      vaseDesignSchema.safeParse({
+        ...migrated,
+        baseTransform: {
+          ...migrated.baseTransform,
+          rotation: 240,
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("loads a legacy Oval with geometry identical to the Version 6 design", () => {
+    const oval = applyDesignCommand(
+      applyDesignCommand(createDefaultVaseDesign(), {
+        type: "SET_MODE",
+        mode: "freeform",
+      }),
+      { type: "SET_CROSS_SECTION_PRESET", crossSection: "oval" },
+    );
+    const legacy: Record<string, unknown> = structuredClone(oval);
+    delete legacy.baseTransform;
+    legacy.schemaVersion = 6;
+    const migrated = parseVaseDesign(legacy);
+    expect(migrated.crossSection).toBe("oval");
+    expect(getCrossSectionPoints(migrated, 0.5, 96)).toEqual(
+      getCrossSectionPoints(oval, 0.5, 96),
+    );
   });
 });

@@ -58,7 +58,8 @@ export type GestureInteractionState =
   | "Released"
   | "Lost"
   | "Cancelled"
-  | "Orbiting";
+  | "Orbiting"
+  | "Leaning";
 
 export interface GestureCursor {
   trackingId: string;
@@ -75,5 +76,5 @@ export interface GesturePerformance {
   detectionFps: number;
   inferenceMs: number;
   droppedFrames: number;
-  workerStatus: "idle" | "loading" | "fallback" | "failed";
+  workerStatus: "idle" | "loading" | "worker" | "main-thread" | "failed";
 }

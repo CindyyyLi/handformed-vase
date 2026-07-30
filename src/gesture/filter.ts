@@ -64,13 +64,20 @@ export class OneEuroFilter {
 }
 
 export class CursorFilter {
-  private readonly x = new OneEuroFilter();
-  private readonly y = new OneEuroFilter();
+  private x = new OneEuroFilter();
+  private y = new OneEuroFilter();
+  private responsive = false;
 
   filter(
     point: { x: number; y: number },
     timestampMs: number,
+    responsive = false,
   ): { x: number; y: number } {
+    if (responsive !== this.responsive) {
+      this.responsive = responsive;
+      this.x = responsive ? new OneEuroFilter(3.1, 0.11) : new OneEuroFilter();
+      this.y = responsive ? new OneEuroFilter(3.1, 0.11) : new OneEuroFilter();
+    }
     return {
       x: this.x.filter(point.x, timestampMs),
       y: this.y.filter(point.y, timestampMs),
@@ -80,5 +87,6 @@ export class CursorFilter {
   reset(): void {
     this.x.reset();
     this.y.reset();
+    this.responsive = false;
   }
 }

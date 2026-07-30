@@ -54,8 +54,16 @@ export function BodyProfileOverlay({
   onCommit: (command: DesignCommand) => void;
   interactionController: InteractionController;
 }) {
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const draggingId = useRef<string | null>(null);
   const dragContext = useRef<ProfileDragContext | null>(null);
+  const addContext = useRef<{
+    design: VaseDesign;
+    pointId: string;
+    side: "left" | "right";
+    direction: number;
+    bounds: DOMRect;
+  } | null>(null);
   const interactionId = useRef<string | null>(null);
   const interactionSource = useRef<InteractionSource>("pointer");
   const [hoverHeight, setHoverHeight] = useState<number | null>(null);
@@ -155,7 +163,31 @@ export function BodyProfileOverlay({
 
   const handlePointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
     if (draggingId.current) {
-      if (interactionId.current && dragContext.current) {
+      if (interactionId.current && addContext.current) {
+        const context = addContext.current;
+        const requested = profileCursorValue(
+          context.design,
+          cameraAzimuth,
+          context.side,
+          { x: event.clientX, y: event.clientY },
+          context.bounds,
+          context.direction,
+        );
+        interactionController.updateInteraction(
+          interactionSource.current,
+          interactionId.current,
+          {
+            type: "ADD_BODY_PROFILE_POINT",
+            point: {
+              id: context.pointId,
+              normalizedHeight: requested.normalizedHeight,
+              scale: requested.scale,
+            },
+            side: commandSide(context.design, context.side),
+            directionAngle: context.direction,
+          },
+        );
+      } else if (interactionId.current && dragContext.current) {
         interactionController.updateInteraction(
           interactionSource.current,
           interactionId.current,
@@ -194,6 +226,7 @@ export function BodyProfileOverlay({
     }
     draggingId.current = null;
     dragContext.current = null;
+    addContext.current = null;
     interactionId.current = null;
   };
 
@@ -206,6 +239,7 @@ export function BodyProfileOverlay({
     }
     draggingId.current = null;
     dragContext.current = null;
+    addContext.current = null;
     interactionId.current = null;
   }, [interactionController]);
 
@@ -227,6 +261,8 @@ export function BodyProfileOverlay({
       onPointerMove={handlePointerMove}
       onPointerCancel={cancelDrag}
       onPointerUp={finishDrag}
+      preserveAspectRatio="none"
+      ref={svgRef}
       viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
     >
       <path

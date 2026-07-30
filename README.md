@@ -61,10 +61,10 @@ npm run build
 - `src/export` — browser-safe ASCII STL conversion
 - `src/store` — Zustand history, derived validation, automatic local
   persistence, and UI selection state
-- `src/input` — command adapter boundary shared by mouse UI and future gesture
-  input
-- `src/components/studio` — persistent viewport, six workflow panels, and
-  contextual mouse tools
+- `src/input` — shared command lifecycle and projected controls for pointer,
+  touch, and gesture input
+- `src/components/studio` — persistent viewport, six workflow panels, direct
+  projected controls, and optional local hand tracking
 
 The editable source of truth is always `VaseDesign`, never the generated vertex
 array. The complete edit path is:
@@ -77,13 +77,19 @@ pattern, rim, and base parameters are evaluated deterministically by the same
 generator used for STL export. The translucent filament shader and visual FDM
 layer lines are presentation-only and do not alter printable geometry.
 
-Phase 1 local saves under `handformed:vase-design:v1` are migrated to schema
-version 2 on load and then written to `handformed:vase-design:v2`. Invalid saved
-data is ignored without replacing the current default design.
+Older local saves are migrated through the versioned schema chain and written
+to `handformed:vase-design:v7`. Invalid saved data is ignored without replacing
+the current default design.
+
+Version 6.1 adds a guarded MediaPipe lifecycle, first-entry input choice,
+versioned contextual gesture coaching, magnetic projected Base/Shape/Transform
+controls, continuous Shape insertion, View Cube, adaptive Orbit actions, and
+Lean-only Palm Lean. Camera frames remain local and are never part of
+`VaseDesign`, saves, checkout, or orders. See
+[`docs/GESTURE_MODE.md`](docs/GESTURE_MODE.md).
 
 ## Intentionally deferred
 
-MediaPipe, camera access, hand gestures, authentication, database storage,
-checkout, Voronoi patterns, voxel sculpting, holes, handles, and additional
-manufacturing materials remain out of scope until the mouse editor and their
-print-strength requirements are ready.
+Authentication, Voronoi patterns, voxel sculpting, holes, handles, and
+additional manufacturing materials remain out of scope until their modeling
+and print-strength requirements are ready.

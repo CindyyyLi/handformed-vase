@@ -65,16 +65,54 @@ export function syntheticHand({
   };
 }
 
-export type ReplayGesture = "pinch-drag" | "open-palm";
+export type ReplayGesture = "pinch-drag" | "open-palm" | "two-hand-base";
 
 export function replayHands(
   gesture: ReplayGesture,
   elapsedMs: number,
 ): DetectedHand[] {
   const cycle = elapsedMs % 6_000;
+  if (gesture === "two-hand-base") {
+    if (cycle >= 4_800) {
+      // Keep both hands tracked while they leave the outline. Production
+      // two-hand shaping commits on an intentional release, while losing one
+      // tracked hand follows the tracking-loss cancellation path.
+      return [
+        syntheticHand({
+          centerX: 0.72,
+          centerY: 0.2,
+          handedness: "Left",
+          scale: 0.3,
+        }),
+        syntheticHand({
+          centerX: 0.28,
+          centerY: 0.2,
+          handedness: "Right",
+          scale: 0.3,
+        }),
+      ];
+    }
+    const progress = Math.min(1, Math.max(0, (cycle - 2_000) / 1_800));
+    return [
+      syntheticHand({
+        centerX: 0.72 - progress * 0.1,
+        centerY: 0.48,
+        handedness: "Left",
+        scale: 0.3,
+      }),
+      syntheticHand({
+        centerX: 0.28 + progress * 0.1,
+        centerY: 0.48,
+        handedness: "Right",
+        scale: 0.3,
+      }),
+    ];
+  }
   if (gesture === "open-palm") {
     const x = 0.65 - Math.min(1, cycle / 4_500) * 0.3;
-    return [syntheticHand({ centerX: x, centerY: 0.58 })];
+    return [
+      syntheticHand({ centerX: x, centerY: 0.58, pinch: cycle >= 4_700 }),
+    ];
   }
   const pinching = cycle >= 1_000 && cycle < 4_400;
   const progress = Math.min(1, Math.max(0, (cycle - 1_400) / 2_600));

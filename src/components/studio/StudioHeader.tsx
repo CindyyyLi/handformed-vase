@@ -22,6 +22,7 @@ interface StudioHeaderProps {
   onRedo: () => void;
   onReset: () => void;
   onSave: () => void;
+  onOpenTutorial?: () => void;
   gestureControl?: ReactNode;
 }
 
@@ -35,6 +36,7 @@ export function StudioHeader({
   onRedo,
   onReset,
   onSave,
+  onOpenTutorial,
   gestureControl,
 }: StudioHeaderProps) {
   const activeIndex = STUDIO_STEPS.indexOf(activeStep);
@@ -69,6 +71,17 @@ export function StudioHeader({
       </nav>
       <div className="studio-actions">
         {gestureControl}
+        {onOpenTutorial ? (
+          <button
+            aria-label="Open Hand Gesture tutorial"
+            className="studio-icon-button studio-help-button"
+            data-testid="open-gesture-tutorial"
+            onClick={onOpenTutorial}
+            type="button"
+          >
+            ?
+          </button>
+        ) : null}
         <button
           className="studio-icon-button"
           disabled={!canUndo}

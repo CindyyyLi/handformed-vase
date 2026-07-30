@@ -205,13 +205,53 @@ function crossSectionCoordinate(
     return { x: Math.cos(angle) * radius, z: Math.sin(angle) * radius };
   }
 
-  const adjustedRadiusX = Math.max(EPSILON, radiusX - inset + radialOffset);
-  const adjustedRadiusY = Math.max(EPSILON, radiusY - inset + radialOffset);
+  const rotation = (design.baseTransform.rotation * Math.PI) / 180;
+  const localAngle = angle - rotation;
+  const adjustedRadiusX = Math.max(
+    EPSILON,
+    radiusX * design.baseTransform.scale.x - inset + radialOffset,
+  );
+  const adjustedRadiusY = Math.max(
+    EPSILON,
+    radiusY * design.baseTransform.scale.z - inset + radialOffset,
+  );
+  const rotateToWorld = (point: { x: number; z: number }) => ({
+    x: point.x * Math.cos(rotation) - point.z * Math.sin(rotation),
+    z: point.x * Math.sin(rotation) + point.z * Math.cos(rotation),
+  });
+  if (design.crossSection === "triangle") {
+    const sectorSize = (Math.PI * 2) / 3;
+    const oriented = localAngle + Math.PI / 2;
+    const sector =
+      ((((oriented + Math.PI / 3) % sectorSize) + sectorSize) % sectorSize) -
+      Math.PI / 3;
+    const polygonRadius = Math.cos(Math.PI / 3) / Math.cos(sector);
+    const softness = clamp((design.cornerRadius - 3) / 42, 0, 0.5);
+    const sectionRadius = interpolate(polygonRadius, 1, softness);
+    return rotateToWorld({
+      x:
+        Math.cos(localAngle) *
+        Math.max(
+          EPSILON,
+          radiusX * design.baseTransform.scale.x * sectionRadius -
+            inset +
+            radialOffset,
+        ),
+      z:
+        Math.sin(localAngle) *
+        Math.max(
+          EPSILON,
+          radiusY * design.baseTransform.scale.z * sectionRadius -
+            inset +
+            radialOffset,
+        ),
+    });
+  }
   if (design.crossSection !== "square") {
-    return {
-      x: Math.cos(angle) * adjustedRadiusX,
-      z: Math.sin(angle) * adjustedRadiusY,
-    };
+    return rotateToWorld({
+      x: Math.cos(localAngle) * adjustedRadiusX,
+      z: Math.sin(localAngle) * adjustedRadiusY,
+    });
   }
 
   const normalizedCorner = clamp(
@@ -221,10 +261,10 @@ function crossSectionCoordinate(
   );
   const exponent = interpolate(10, 2.35, normalizedCorner);
   const power = 2 / exponent;
-  return {
-    x: signedPower(Math.cos(angle), power) * adjustedRadiusX,
-    z: signedPower(Math.sin(angle), power) * adjustedRadiusY,
-  };
+  return rotateToWorld({
+    x: signedPower(Math.cos(localAngle), power) * adjustedRadiusX,
+    z: signedPower(Math.sin(localAngle), power) * adjustedRadiusY,
+  });
 }
 
 export function getMinimumCrossSectionRadius(
@@ -271,9 +311,15 @@ export function getMinimumCrossSectionRadius(
     }
     return Math.max(EPSILON, minimum - inset);
   }
+  const presetMinimum =
+    design.crossSection === "triangle"
+      ? interpolate(0.5, 1, clamp((design.cornerRadius - 3) / 42, 0, 0.5))
+      : 1;
   return Math.max(
     EPSILON,
     Math.min(profile.radiusX, profile.radiusY) *
+      Math.min(design.baseTransform.scale.x, design.baseTransform.scale.z) *
+      presetMinimum *
       rimScaleMinimum *
       scale *
       independentMinimum -

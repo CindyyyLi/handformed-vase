@@ -8,12 +8,15 @@ import { createInteractionController } from "@/input/interaction-controller";
 import {
   createProfileDragContext,
   createRimDragContext,
+  createTransformDragContext,
+  crossSectionCursorValue,
   localDetailRadialDelta,
   nearestProfileHandle,
   profileCursorValue,
   twoHandResizeCommand,
   updateProfileDrag,
   updateRimDrag,
+  updateTransformDrag,
 } from "@/input/modeling-interactions";
 import { validatePrint } from "@/validation/print-validation";
 import { describe, expect, it, vi } from "vitest";
@@ -171,6 +174,37 @@ describe("Version 6 shared gesture input adapter", () => {
     expect(localDetailRadialDelta(100, 120, -1)).toBeCloseTo(-2.4);
     expect(localDetailRadialDelta(100, 1_000, 1)).toBe(6);
     expect(localDetailRadialDelta(100, -1_000, 1)).toBe(-6);
+  });
+
+  it("Base point and add drags share polar cursor mapping", () => {
+    expect(
+      crossSectionCursorValue({ x: 100, y: 100 }, 50, { x: 100, y: 50 }),
+    ).toEqual({ angle: -Math.PI / 2, radiusScale: 1 });
+  });
+
+  it("Transform handle and Palm Lean share deterministic command math", () => {
+    const design = freeform();
+    for (const target of [
+      { tool: "twist" } as const,
+      { tool: "lean" } as const,
+      { tool: "taper", side: "right" } as const,
+    ]) {
+      const pointer = createTransformDragContext(
+        design,
+        target,
+        { x: 100, y: 100 },
+        Math.PI / 2,
+      );
+      const gesture = createTransformDragContext(
+        design,
+        target,
+        { x: 100, y: 100 },
+        Math.PI / 2,
+      );
+      expect(updateTransformDrag(pointer, { x: 145, y: 100 }, 174)).toEqual(
+        updateTransformDrag(gesture, { x: 145, y: 100 }, 174),
+      );
+    }
   });
 
   it("Rim Move and Tilt share the same command math for pointer and gesture", () => {

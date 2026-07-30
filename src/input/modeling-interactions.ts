@@ -25,6 +25,19 @@ export interface ClientPoint {
   y: number;
 }
 
+export function crossSectionCursorValue(
+  center: ClientPoint,
+  unitRadiusPx: number,
+  cursor: ClientPoint,
+): { angle: number; radiusScale: number } {
+  const x = cursor.x - center.x;
+  const y = cursor.y - center.y;
+  return {
+    angle: Math.atan2(y, x),
+    radiusScale: Math.hypot(x, y) / Math.max(1, unitRadiusPx),
+  };
+}
+
 export interface ClientBounds {
   left: number;
   top: number;
@@ -45,6 +58,94 @@ export interface CameraDragFrame {
   zoom: number;
 }
 
+export type TransformDragTarget = {
+  tool: "twist" | "lean" | "taper";
+  side?: "left" | "right";
+};
+
+export interface TransformDragContext {
+  design: VaseDesign;
+  target: TransformDragTarget;
+  start: ClientPoint;
+  cameraAzimuth: number;
+}
+
+export function createTransformDragContext(
+  design: VaseDesign,
+  target: TransformDragTarget,
+  start: ClientPoint,
+  cameraAzimuth: number,
+): TransformDragContext {
+  return {
+    design: structuredClone(design),
+    target,
+    start,
+    cameraAzimuth,
+  };
+}
+
+export function updateTransformDrag(
+  context: TransformDragContext,
+  cursor: ClientPoint,
+  cameraZoom: number,
+): DesignCommand {
+  const dx = cursor.x - context.start.x;
+  if (context.target.tool === "twist") {
+    return {
+      type: "SET_TWIST",
+      amount: context.design.twist.amount + dx * 0.8,
+    };
+  }
+  if (context.target.tool === "taper") {
+    const sideSign = context.target.side === "left" ? -1 : 1;
+    return {
+      type: "SET_TAPER",
+      amount: context.design.taper.amount + dx * sideSign * 0.0035,
+    };
+  }
+  const radians = context.cameraAzimuth;
+  const screenRight = { x: Math.sin(radians), z: -Math.cos(radians) };
+  const startProjected =
+    context.design.rim.offset.x * screenRight.x +
+    context.design.rim.offset.z * screenRight.z;
+  const projected = startProjected + (dx * 100) / Math.max(1, cameraZoom);
+  const worldX = screenRight.x * projected;
+  const worldZ = screenRight.z * projected;
+  let direction = (Math.atan2(worldZ, worldX) * 180) / Math.PI;
+  if (direction > 180) direction -= 360;
+  if (direction < -180) direction += 360;
+  return {
+    type: "SET_LEAN",
+    amount: Math.hypot(worldX, worldZ),
+    direction,
+  };
+}
+
+export function twoHandTransformCommand(
+  snapshot: VaseDesign,
+  tool: "lean" | "twist",
+  relativeUpperX: number,
+  angleDelta: number,
+  cameraAzimuth: number,
+  cameraZoom: number,
+): DesignCommand | null {
+  if (tool === "twist") {
+    if (Math.abs(angleDelta) < 0.001) return null;
+    return {
+      type: "SET_TWIST",
+      amount: snapshot.twist.amount + (angleDelta * 180 * 1.05) / Math.PI,
+    };
+  }
+  if (Math.abs(relativeUpperX) < 0.01) return null;
+  const context = createTransformDragContext(
+    snapshot,
+    { tool: "lean" },
+    { x: 0, y: 0 },
+    cameraAzimuth,
+  );
+  return updateTransformDrag(context, { x: relativeUpperX, y: 0 }, cameraZoom);
+}
+
 export type ProfileVisibleSide = "left" | "right";
 
 export interface ProfileDragContext {
@@ -62,6 +163,91 @@ export interface ProfileHandle {
   clientX: number;
   clientY: number;
   distance: number;
+}
+
+export interface ProjectedProfileAnchor {
+  clientX: number;
+  clientY: number;
+  normalizedHeight: number;
+  scale: number;
+  pixelsPerModelUnit: number;
+  profileHeightPx: number;
+}
+
+export interface ProjectedProfileDragContext {
+  design: VaseDesign;
+  pointId: string;
+  side: ProfileVisibleSide;
+  direction: number;
+  start: ClientPoint;
+  startNormalizedHeight: number;
+  startScale: number;
+  pixelsPerModelUnit: number;
+  profileHeightPx: number;
+  add: boolean;
+}
+
+export function createProjectedProfileDragContext(
+  design: VaseDesign,
+  pointId: string,
+  side: ProfileVisibleSide,
+  direction: number,
+  anchor: ProjectedProfileAnchor,
+  add: boolean,
+): ProjectedProfileDragContext {
+  return {
+    design: structuredClone(design),
+    pointId,
+    side,
+    direction,
+    start: { x: anchor.clientX, y: anchor.clientY },
+    startNormalizedHeight: anchor.normalizedHeight,
+    startScale: anchor.scale,
+    pixelsPerModelUnit: Math.max(0.1, anchor.pixelsPerModelUnit),
+    profileHeightPx: Math.max(40, anchor.profileHeightPx),
+    add,
+  };
+}
+
+/** Shared pointer/gesture operation for controls projected on the 3D vase. */
+export function updateProjectedProfileDrag(
+  context: ProjectedProfileDragContext,
+  cursor: ClientPoint,
+): DesignCommand {
+  const sideSign = context.side === "left" ? -1 : 1;
+  const normalizedHeight = Math.min(
+    1,
+    Math.max(
+      0,
+      context.startNormalizedHeight -
+        (cursor.y - context.start.y) / context.profileHeightPx,
+    ),
+  );
+  const scale = Math.min(
+    125,
+    Math.max(
+      8,
+      context.startScale +
+        ((cursor.x - context.start.x) * sideSign) / context.pixelsPerModelUnit,
+    ),
+  );
+  const side: BodyProfileSide =
+    context.design.profileSymmetry === "independent" ? context.side : "shared";
+  return context.add
+    ? {
+        type: "ADD_BODY_PROFILE_POINT",
+        point: { id: context.pointId, normalizedHeight, scale },
+        side,
+        directionAngle: context.direction,
+      }
+    : {
+        type: "MOVE_BODY_PROFILE_POINT",
+        pointId: context.pointId,
+        normalizedHeight,
+        scale,
+        side,
+        directionAngle: context.direction,
+      };
 }
 
 export function profileAtVisibleSide(

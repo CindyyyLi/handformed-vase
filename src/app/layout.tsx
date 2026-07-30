@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: {
-    default: "Handformed — Shape objects with feeling",
+    default: "Handformed — Shape objects with your touch",
     template: "%s · Handformed",
   },
   description:

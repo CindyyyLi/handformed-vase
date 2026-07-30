@@ -23,6 +23,11 @@ import { type ThreeEvent, useThree } from "@react-three/fiber";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Vector3 } from "three";
 import type { RimMode } from "./StepPanel";
+import type { ProjectedHoverState } from "@/input/viewport-bridge";
+import {
+  deriveRimFeedbackPhase,
+  type RimFeedbackPhase,
+} from "@/input/rim-feedback";
 
 type ResizeAxis = "x" | "z";
 
@@ -31,6 +36,13 @@ interface DragState {
   source: InteractionSource;
   interactionId: string;
   context: RimDragContext;
+  moved: boolean;
+}
+
+export interface RimInteractionFeedback {
+  phase: RimFeedbackPhase;
+  handleId: string | null;
+  source: "pointer" | "touch" | "gesture" | null;
 }
 
 function tuple(vector: {
@@ -50,7 +62,8 @@ export function RimSculptHandles({
   onSelectPoint,
   onCommit,
   interactionController,
-  gestureHoveredHandle,
+  gestureFeedback,
+  onInteractionFeedback,
 }: {
   design: VaseDesign;
   mode: RimMode;
@@ -60,12 +73,28 @@ export function RimSculptHandles({
   onSelectPoint: (pointId: string | null) => void;
   onCommit: (command: DesignCommand) => void;
   interactionController: InteractionController;
-  gestureHoveredHandle?: string | null;
+  gestureFeedback: ProjectedHoverState;
+  onInteractionFeedback: (feedback: RimInteractionFeedback) => void;
 }) {
   const { camera } = useThree();
   const drag = useRef<DragState | null>(null);
   const [hoveredHandle, setHoveredHandle] = useState<string | null>(null);
   const [draggedHandle, setDraggedHandle] = useState<string | null>(null);
+  const [releasedHandle, setReleasedHandle] = useState<string | null>(null);
+  const [pointerDragMoved, setPointerDragMoved] = useState(false);
+  const [sculptDragStart, setSculptDragStart] = useState<
+    [number, number, number] | null
+  >(null);
+  const appliedTimer = useRef<number | null>(null);
+  const previousGesture = useRef<{
+    state: ProjectedHoverState["state"];
+    id: string | null;
+  }>({ state: "none", id: null });
+  const gestureHoveredHandle =
+    gestureFeedback.targetKind === "rim" ||
+    gestureFeedback.targetKind === "rim-candidate"
+      ? gestureFeedback.id
+      : null;
   const center = useMemo(
     () => createSpineFrames(design, [1])[0].point,
     [design],
@@ -93,17 +122,109 @@ export function RimSculptHandles({
       }),
     [design],
   );
+  const feedbackPoint =
+    design.rim.sculptPoints.find(
+      (point) =>
+        `sculpt-${point.id}` ===
+        (draggedHandle ?? hoveredHandle ?? gestureHoveredHandle),
+    ) ?? selectedPoint;
   const affectedArc = useMemo(() => {
-    if (!selectedPoint) return [];
+    if (!feedbackPoint) return [];
     return Array.from({ length: 49 }, (_, index) => {
       const angle =
-        selectedPoint.angle -
-        selectedPoint.angularFalloff +
-        (index / 48) * selectedPoint.angularFalloff * 2;
+        feedbackPoint.angle -
+        feedbackPoint.angularFalloff +
+        (index / 48) * feedbackPoint.angularFalloff * 2;
       const point = getCrossSectionPoint(design, 1, angle);
       return [point.x, point.y, point.z] as [number, number, number];
     });
-  }, [design, selectedPoint]);
+  }, [design, feedbackPoint]);
+  const tangentGuide = useMemo(() => {
+    if (!feedbackPoint) return [];
+    return [-0.1, 0.1].map((delta) =>
+      tuple(getCrossSectionPoint(design, 1, feedbackPoint.angle + delta)),
+    );
+  }, [design, feedbackPoint]);
+  const feedbackHandle =
+    releasedHandle ?? draggedHandle ?? hoveredHandle ?? gestureHoveredHandle;
+  const feedbackPhase = deriveRimFeedbackPhase({
+    releasedHandle,
+    draggedHandle: pointerDragMoved ? draggedHandle : null,
+    gestureState: gestureFeedback.state,
+    gestureHandle: gestureHoveredHandle,
+    hoveredHandle,
+    hoveredIsSelected:
+      Boolean(selectedPoint) && hoveredHandle === `sculpt-${selectedPoint?.id}`,
+    selected: Boolean(selectedPoint || draggedHandle),
+  });
+
+  useEffect(() => {
+    if (mode !== "sculpt" || !active) return;
+    onInteractionFeedback({
+      phase: feedbackPhase,
+      handleId:
+        feedbackHandle ?? (selectedPoint ? `sculpt-${selectedPoint.id}` : null),
+      source: gestureHoveredHandle
+        ? "gesture"
+        : hoveredHandle || draggedHandle
+          ? "pointer"
+          : null,
+    });
+  }, [
+    active,
+    draggedHandle,
+    feedbackHandle,
+    feedbackPhase,
+    gestureHoveredHandle,
+    hoveredHandle,
+    mode,
+    onInteractionFeedback,
+    releasedHandle,
+    selectedPoint,
+  ]);
+
+  useEffect(() => {
+    const previous = previousGesture.current;
+    if (
+      previous.state === "dragging" &&
+      gestureFeedback.state !== "dragging" &&
+      previous.id?.startsWith("sculpt-")
+    ) {
+      setReleasedHandle(previous.id);
+      if (appliedTimer.current !== null) {
+        window.clearTimeout(appliedTimer.current);
+      }
+      appliedTimer.current = window.setTimeout(() => {
+        setReleasedHandle(null);
+        setSculptDragStart(null);
+      }, 520);
+    }
+    if (
+      previous.state !== "dragging" &&
+      gestureFeedback.state === "dragging" &&
+      gestureHoveredHandle?.startsWith("sculpt-")
+    ) {
+      const point = design.rim.sculptPoints.find(
+        (entry) => `sculpt-${entry.id}` === gestureHoveredHandle,
+      );
+      if (point) {
+        setSculptDragStart(tuple(getCrossSectionPoint(design, 1, point.angle)));
+      }
+    }
+    previousGesture.current = {
+      state: gestureFeedback.state,
+      id: gestureHoveredHandle,
+    };
+  }, [design, gestureFeedback.state, gestureHoveredHandle]);
+
+  useEffect(
+    () => () => {
+      if (appliedTimer.current !== null) {
+        window.clearTimeout(appliedTimer.current);
+      }
+    },
+    [],
+  );
 
   const cancelDrag = useCallback(() => {
     if (drag.current) {
@@ -115,7 +236,11 @@ export function RimSculptHandles({
     drag.current = null;
     setHoveredHandle(null);
     setDraggedHandle(null);
-  }, [interactionController]);
+    setReleasedHandle(null);
+    setPointerDragMoved(false);
+    setSculptDragStart(null);
+    onInteractionFeedback({ phase: "idle", handleId: null, source: null });
+  }, [interactionController, onInteractionFeedback]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -181,7 +306,17 @@ export function RimSculptHandles({
         x: event.nativeEvent.clientX,
         y: event.nativeEvent.clientY,
       }),
+      moved: false,
     };
+    setPointerDragMoved(false);
+    if (dragMode === "sculpt" && sculptPointId) {
+      const point = design.rim.sculptPoints.find(
+        (entry) => entry.id === sculptPointId,
+      );
+      if (point) {
+        setSculptDragStart(tuple(getCrossSectionPoint(design, 1, point.angle)));
+      }
+    }
     setDraggedHandle(
       sculptPointId
         ? `sculpt-${sculptPointId}`
@@ -199,6 +334,13 @@ export function RimSculptHandles({
     const current = drag.current;
     if (!current || current.pointerId !== event.pointerId) return;
     event.stopPropagation();
+    current.moved = true;
+    setPointerDragMoved(true);
+    onInteractionFeedback({
+      phase: "dragging",
+      handleId: draggedHandle,
+      source: current.source,
+    });
     const right = new Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
     const up = new Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
     const forward = new Vector3();
@@ -219,12 +361,24 @@ export function RimSculptHandles({
     const current = drag.current;
     if (!current || current.pointerId !== event.pointerId) return;
     event.stopPropagation();
+    const completedHandle = draggedHandle;
     drag.current = null;
     setDraggedHandle(null);
+    setPointerDragMoved(false);
+    setReleasedHandle(completedHandle);
     interactionController.commitInteraction(
       current.source,
       current.interactionId,
     );
+    onInteractionFeedback({
+      phase: "applied",
+      handleId: completedHandle,
+      source: current.source,
+    });
+    appliedTimer.current = window.setTimeout(() => {
+      setReleasedHandle(null);
+      setSculptDragStart(null);
+    }, 520);
   };
 
   const sharedEvents = {
@@ -409,11 +563,43 @@ export function RimSculptHandles({
         <>
           {affectedArc.length > 1 ? (
             <Line
-              color="#ffb068"
+              color={feedbackPhase === "dragging" ? "#fff0a8" : "#ffb068"}
               depthTest={false}
-              lineWidth={5}
+              lineWidth={
+                feedbackPhase === "near"
+                  ? 6
+                  : feedbackPhase === "dragging"
+                    ? 7
+                    : 5
+              }
               points={affectedArc}
               renderOrder={21}
+            />
+          ) : null}
+          {tangentGuide.length === 2 &&
+          (feedbackPhase === "selected" || feedbackPhase === "dragging") ? (
+            <Line
+              color="#fff6c9"
+              dashed
+              dashScale={12}
+              depthTest={false}
+              lineWidth={2.2}
+              points={tangentGuide}
+              renderOrder={23}
+            />
+          ) : null}
+          {feedbackPhase === "dragging" && sculptDragStart && feedbackPoint ? (
+            <Line
+              color="#ffffff"
+              dashed
+              dashScale={10}
+              depthTest={false}
+              lineWidth={2.8}
+              points={[
+                sculptDragStart,
+                tuple(getCrossSectionPoint(design, 1, feedbackPoint.angle)),
+              ]}
+              renderOrder={24}
             />
           ) : null}
           {sculptCandidates.map(({ angle, position }, index) => {
@@ -427,6 +613,25 @@ export function RimSculptHandles({
             const handleId = control
               ? `sculpt-${control.id}`
               : `rim-candidate-${index}`;
+            const highlighted =
+              isSelected ||
+              hoveredHandle === handleId ||
+              gestureHoveredHandle === handleId ||
+              draggedHandle === handleId ||
+              releasedHandle === handleId;
+            const markerRadius =
+              draggedHandle === handleId
+                ? 6.4
+                : hoveredHandle === handleId ||
+                    gestureHoveredHandle === handleId
+                  ? gestureFeedback.state === "armed"
+                    ? 5.8
+                    : 5.3
+                  : isSelected
+                    ? 5.2
+                    : control
+                      ? 4.1
+                      : 2.4;
             return (
               <group key={`rim-candidate-${index}`}>
                 <mesh
@@ -453,6 +658,16 @@ export function RimSculptHandles({
                       },
                     });
                     onSelectPoint(id);
+                    const createdHandle = `sculpt-${id}`;
+                    setHoveredHandle(createdHandle);
+                    setReleasedHandle(createdHandle);
+                    if (appliedTimer.current !== null) {
+                      window.clearTimeout(appliedTimer.current);
+                    }
+                    appliedTimer.current = window.setTimeout(
+                      () => setReleasedHandle(null),
+                      520,
+                    );
                   }}
                   onPointerOut={() => setHoveredHandle(null)}
                   onPointerOver={(event) => {
@@ -480,22 +695,7 @@ export function RimSculptHandles({
                         },
                   }}
                 >
-                  <sphereGeometry
-                    args={[
-                      draggedHandle === handleId
-                        ? 6
-                        : hoveredHandle === handleId ||
-                            gestureHoveredHandle === handleId
-                          ? 5.2
-                          : isSelected
-                            ? 5.2
-                            : control
-                              ? 4.1
-                              : 2.4,
-                      14,
-                      14,
-                    ]}
-                  />
+                  <sphereGeometry args={[markerRadius, 14, 14]} />
                   <meshBasicMaterial
                     color={
                       draggedHandle === handleId
@@ -514,6 +714,23 @@ export function RimSculptHandles({
                     transparent={!control && !isSelected}
                   />
                 </mesh>
+                {highlighted ? (
+                  <mesh
+                    position={[position.x, position.y, position.z]}
+                    renderOrder={24}
+                  >
+                    <sphereGeometry args={[markerRadius + 1.15, 14, 14]} />
+                    <meshBasicMaterial
+                      color={
+                        feedbackPhase === "dragging" ? "#ffffff" : "#ffdfaa"
+                      }
+                      depthTest={false}
+                      transparent
+                      opacity={0.9}
+                      wireframe
+                    />
+                  </mesh>
+                ) : null}
               </group>
             );
           })}

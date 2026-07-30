@@ -52,9 +52,15 @@ describe("Phase 3 editing commands", () => {
     ).toEqual(wheel);
   });
 
-  it("switches Round, Oval, Square, and Draw Custom without losing custom points", () => {
+  it("switches every stored Base preset without losing custom points", () => {
     let design = freeform();
-    for (const crossSection of ["round", "oval", "square", "custom"] as const) {
+    for (const crossSection of [
+      "round",
+      "oval",
+      "square",
+      "triangle",
+      "custom",
+    ] as const) {
       design = applyDesignCommand(design, {
         type: "SET_CROSS_SECTION_PRESET",
         crossSection,

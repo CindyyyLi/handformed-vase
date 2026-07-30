@@ -8,23 +8,115 @@ async function openFreshStudio(page: import("@playwright/test").Page) {
     "data-ready",
     "true",
   );
+  const pointerChoice = page.getByTestId("welcome-continue-pointer");
+  if ((await pointerChoice.count()) === 1) await pointerChoice.click();
   await expect(page.getByTestId("print-status")).toContainText("Print Ready");
 }
 
 async function savedDesign(page: import("@playwright/test").Page) {
   return page.evaluate(() => {
-    const saved = localStorage.getItem("handformed:vase-design:v6");
+    const saved =
+      localStorage.getItem("handformed:vase-design:v7") ??
+      localStorage.getItem("handformed:vase-design:v6");
     return saved ? JSON.parse(saved) : null;
   });
 }
 
-test("Gesture Mode explains privacy before permission and preserves pointer fallback", async ({
+test("first Studio entry offers a local input choice and remembers it", async ({
+  page,
+}) => {
+  await page.goto("/studio", { waitUntil: "domcontentloaded" });
+  await page.evaluate(() => localStorage.clear());
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.getByTestId("studio-app")).toHaveAttribute(
+    "data-ready",
+    "true",
+  );
+  const welcome = page.getByRole("dialog", { name: "Shape in your hands" });
+  await expect(welcome).toContainText("runs locally in this browser");
+  await expect(welcome).toContainText("never recorded, uploaded, or saved");
+  await page.getByTestId("welcome-continue-pointer").click();
+  await expect(welcome).toHaveCount(0);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(welcome).toHaveCount(0);
+  await page.getByTestId("open-gesture-tutorial").click();
+  await expect(page.getByTestId("gesture-tutorial")).toContainText(
+    "Replay a section tip",
+  );
+  await expect(page.getByTestId("gesture-tutorial")).toContainText(
+    "Replay this section tutorial",
+  );
+});
+
+test("first-entry prompt stays focused on input choice and privacy", async ({
+  page,
+}) => {
+  await page.goto("/studio", { waitUntil: "domcontentloaded" });
+  await page.evaluate(() => localStorage.clear());
+  await page.reload({ waitUntil: "domcontentloaded" });
+  const welcome = page.getByRole("dialog", { name: "Shape in your hands" });
+  await expect(welcome).toContainText("Try Hand Shaping");
+  await expect(welcome).toContainText("Continue with Mouse");
+  await expect(welcome).not.toContainText("Preview the gesture tutorial");
+});
+
+test("resetting gesture tutorials preserves saved vase and input choice", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  const before = await savedDesign(page);
+  const choice = await page.evaluate(() =>
+    localStorage.getItem("handformed:studio-input-choice:v1"),
+  );
+  await page.getByTestId("open-gesture-tutorial").click();
+  await page.getByRole("button", { name: "Reset all gesture tips" }).click();
+  await expect(page.getByRole("status")).toContainText(
+    "vase data was not changed",
+  );
+  expect(await savedDesign(page)).toEqual(before);
+  expect(
+    await page.evaluate(() =>
+      localStorage.getItem("handformed:studio-input-choice:v1"),
+    ),
+  ).toBe(choice);
+});
+
+test("gesture welcome defers camera permission until explicit consent", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    (window as typeof window & { __cameraRequests?: number }).__cameraRequests =
+      0;
+    navigator.mediaDevices.getUserMedia = async () => {
+      (
+        window as typeof window & { __cameraRequests?: number }
+      ).__cameraRequests! += 1;
+      throw new DOMException("Permission denied for test", "NotAllowedError");
+    };
+  });
+  await page.goto("/studio", { waitUntil: "domcontentloaded" });
+  await page.evaluate(() => localStorage.clear());
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.getByTestId("welcome-try-gestures").click();
+  await expect(
+    page.getByRole("dialog", { name: "Shape with your hands" }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () =>
+        (window as typeof window & { __cameraRequests?: number })
+          .__cameraRequests ?? 0,
+    ),
+  ).toBe(0);
+});
+
+test("Hand Shaping explains privacy before permission and preserves pointer fallback", async ({
   page,
 }) => {
   await openFreshStudio(page);
   await page.getByTestId("gesture-mode-toggle").click();
   const privacy = page.getByRole("dialog", {
-    name: "Shape with hand gestures",
+    name: "Shape with your hands",
   });
   await expect(privacy).toContainText(
     "Camera frames are processed locally in this browser",
@@ -40,7 +132,7 @@ test("Gesture Mode explains privacy before permission and preserves pointer fall
   });
   await page.getByTestId("gesture-mode-toggle").click();
   await page
-    .getByRole("dialog", { name: "Shape with hand gestures" })
+    .getByRole("dialog", { name: "Shape with your hands" })
     .getByRole("button", { name: "Continue to camera" })
     .click();
   await expect(page.getByTestId("gesture-preview")).toContainText(
@@ -48,6 +140,15 @@ test("Gesture Mode explains privacy before permission and preserves pointer fall
   );
   await expect(page.getByTestId("gesture-preview")).toContainText(
     "Pointer and touch editing are still available",
+  );
+  await expect(page.getByTestId("gesture-preview")).toContainText(
+    "Retry Camera",
+  );
+  await expect(page.getByTestId("gesture-preview")).toContainText(
+    "Choose Camera",
+  );
+  await expect(page.getByTestId("gesture-preview")).toContainText(
+    "Continue Without Camera",
   );
 
   await page.getByTestId("mode-freeform").click();
@@ -71,7 +172,7 @@ test("development landmark replay drives explicit Open Palm Orbit without histor
 
   await page.getByTestId("gesture-mode-toggle").click();
   await page
-    .getByRole("dialog", { name: "Shape with hand gestures" })
+    .getByRole("dialog", { name: "Shape with your hands" })
     .getByRole("button", { name: "Open palm" })
     .click();
   await expect(page.getByTestId("gesture-preview")).toContainText("Ready");
@@ -86,6 +187,73 @@ test("development landmark replay drives explicit Open Palm Orbit without histor
   expect(await savedDesign(page)).toEqual(before);
   await page.getByTestId("gesture-mode-toggle").click();
   await expect(page.getByTestId("gesture-preview")).toHaveCount(0);
+});
+
+test("development two-hand Base replay stays responsive and creates one undoable edit", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("mode-freeform").click();
+  await page.evaluate(() =>
+    localStorage.setItem("handformed:hand-shaping-tutorial:v3", "done"),
+  );
+  const before = await savedDesign(page);
+  await page.getByTestId("gesture-mode-toggle").click();
+  await page
+    .getByRole("dialog", { name: "Shape with your hands" })
+    .getByRole("button", { name: "Two-hand Base" })
+    .click();
+  await expect(page.getByTestId("gesture-preview")).toContainText("Ready");
+  await page.locator("details.gesture-debug").evaluate((element) => {
+    (element as HTMLDetailsElement).open = true;
+  });
+  const metrics = page.getByTestId("latency-metrics");
+  await page.waitForTimeout(3_400);
+  await expect(metrics).toContainText("Inference / render / preview");
+  await expect(metrics).not.toContainText("0 / 0 / 0 fps");
+  await expect
+    .poll(
+      async () => {
+        const scale = (await savedDesign(page))?.baseTransform.scale;
+        return scale ? Math.min(scale.x, scale.z) : 1;
+      },
+      { timeout: 9_000 },
+    )
+    .toBeLessThan(1);
+  const changed = await savedDesign(page);
+  expect(
+    Math.min(changed.baseTransform.scale.x, changed.baseTransform.scale.z),
+  ).toBeLessThan(1);
+  await page.getByTestId("undo-button").click();
+  expect(await savedDesign(page)).toEqual(before);
+  await page.getByTestId("gesture-mode-toggle").click();
+});
+
+test("development Open Palm replay arms and commits one Palm Lean", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("mode-freeform").click();
+  await page.getByTestId("step-transform").click();
+  await page.getByTestId("transform-tool-lean").click();
+
+  await page.getByTestId("gesture-mode-toggle").click();
+  await page
+    .getByRole("dialog", { name: "Shape with your hands" })
+    .getByRole("button", { name: "Open palm" })
+    .click();
+  await expect(page.getByTestId("gesture-preview")).toContainText(
+    "PALM LEAN READY",
+    { timeout: 8_000 },
+  );
+  await expect
+    .poll(async () => (await savedDesign(page))?.lean.amount ?? 0, {
+      timeout: 8_000,
+    })
+    .not.toBe(0);
+  await page.getByTestId("undo-button").click();
+  expect((await savedDesign(page)).lean.amount).toBe(0);
+  await page.getByTestId("gesture-mode-toggle").click();
 });
 
 test("local MediaPipe fallback initializes and camera shutdown stops every track", async ({
@@ -110,7 +278,7 @@ test("local MediaPipe fallback initializes and camera shutdown stops every track
   });
   await page.getByTestId("gesture-mode-toggle").click();
   await page
-    .getByRole("dialog", { name: "Shape with hand gestures" })
+    .getByRole("dialog", { name: "Shape with your hands" })
     .getByRole("button", { name: "Continue to camera" })
     .click();
   await expect(page.getByTestId("gesture-preview")).toContainText(
@@ -133,6 +301,64 @@ test("local MediaPipe fallback initializes and camera shutdown stops every track
         ).__gestureTestStream
           ?.getTracks()
           .every((track) => track.readyState === "ended"),
+      ),
+    )
+    .toBe(true);
+});
+
+test("rapid Gesture off and retry ignores stale camera sessions", async ({
+  page,
+}) => {
+  test.setTimeout(45_000);
+  await openFreshStudio(page);
+  await page.evaluate(() => {
+    (
+      window as typeof window & { __gestureStreams?: MediaStream[] }
+    ).__gestureStreams = [];
+    navigator.mediaDevices.getUserMedia = async () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 640;
+      canvas.height = 480;
+      canvas.style.display = "none";
+      document.body.appendChild(canvas);
+      const context = canvas.getContext("2d")!;
+      context.fillStyle = "#20292b";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      const stream = canvas.captureStream(15);
+      (
+        window as typeof window & { __gestureStreams?: MediaStream[] }
+      ).__gestureStreams!.push(stream);
+      return stream;
+    };
+    navigator.mediaDevices.enumerateDevices = async () => [];
+  });
+  await page.getByTestId("gesture-mode-toggle").click();
+  await page
+    .getByRole("dialog", { name: "Shape with your hands" })
+    .getByRole("button", { name: "Continue to camera" })
+    .click();
+  await page.getByTestId("gesture-mode-toggle").click();
+  await page.getByTestId("gesture-mode-toggle").click();
+  await page
+    .getByRole("dialog", { name: "Shape with your hands" })
+    .getByRole("button", { name: "Continue to camera" })
+    .click();
+  await expect(page.getByTestId("gesture-preview")).toContainText(
+    "Calibrating",
+    { timeout: 20_000 },
+  );
+  await page
+    .getByRole("dialog", { name: "Camera and framing" })
+    .getByRole("button", { name: "Cancel" })
+    .click();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (
+          window as typeof window & { __gestureStreams?: MediaStream[] }
+        ).__gestureStreams?.every((stream) =>
+          stream.getTracks().every((track) => track.readyState === "ended"),
+        ),
       ),
     )
     .toBe(true);
@@ -226,7 +452,7 @@ test("new Wheel and Freeform presets are uniform and mode-safe", async ({
   expect(await savedDesign(page)).toBeNull();
 
   await page.getByTestId("mode-freeform").click();
-  for (const preset of ["round", "oval", "square", "custom"]) {
+  for (const preset of ["round", "square", "triangle", "custom"]) {
     await expect(page.getByTestId(`cross-section-${preset}`)).toBeVisible();
   }
   let design = await savedDesign(page);
@@ -235,7 +461,7 @@ test("new Wheel and Freeform presets are uniform and mode-safe", async ({
       .size,
   ).toBe(1);
 
-  for (const preset of ["round", "oval", "square"]) {
+  for (const preset of ["round", "square", "triangle"]) {
     await page.getByTestId(`cross-section-${preset}`).click();
     await expect(page.getByTestId(`cross-section-${preset}`)).toHaveAttribute(
       "aria-pressed",
@@ -264,12 +490,170 @@ test("new Wheel and Freeform presets are uniform and mode-safe", async ({
   ).toBe(true);
 });
 
+test("Hand Shaping utilities, previews, settings, and responsive docking stay separate", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("mode-freeform").click();
+
+  const rail = page.getByTestId("base-utility-rail");
+  await expect(rail).toBeVisible();
+  await expect
+    .poll(async () => {
+      const outline = await page.locator(".base-contour-path").boundingBox();
+      const stage = await page
+        .getByTestId("viewport-edit-surface")
+        .boundingBox();
+      if (!outline || !stage) return 0;
+      return (
+        Math.max(outline.width, outline.height) /
+        Math.min(stage.width, stage.height)
+      );
+    })
+    .toBeLessThanOrEqual(0.72);
+  const outline = await page.locator(".base-contour-path").boundingBox();
+  const stage = await page.getByTestId("viewport-edit-surface").boundingBox();
+  expect(
+    Math.max(outline!.width, outline!.height) /
+      Math.min(stage!.width, stage!.height),
+  ).toBeGreaterThanOrEqual(0.68);
+  expect(
+    await rail
+      .locator(":scope > [data-dock-slot]")
+      .evaluateAll((elements) =>
+        elements.map((element) => element.getAttribute("data-dock-slot")),
+      ),
+  ).toEqual(["view-controls", "previews", "status", "camera", "debug"]);
+  await expect(page.getByTestId("hand-shaping-status")).toContainText(
+    "HAND SHAPING · OFF",
+  );
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(page.getByTestId("hand-shaping-settings")).toBeVisible();
+  for (const [testId, label] of [
+    ["virtual-hand-full", "Full Hand"],
+    ["virtual-hand-fingertips", "Fingertips"],
+    ["virtual-hand-hidden", "Hidden"],
+  ] as const) {
+    await expect(page.getByTestId(testId)).toContainText(label);
+  }
+  await expect(page.getByTestId("virtual-hand-cursor")).toHaveCount(0);
+  for (const [testId, label] of [
+    ["clay-response-soft", "Soft"],
+    ["clay-response-balanced", "Balanced"],
+    ["clay-response-firm", "Firm"],
+    ["touch-hold-time-fast", "Fast"],
+    ["touch-hold-time-normal", "Normal"],
+    ["touch-hold-time-deliberate", "Deliberate"],
+  ] as const) {
+    await expect(page.getByTestId(testId)).toContainText(label);
+  }
+  await expect(page.getByTestId("hand-shaping-settings")).toContainText(
+    "How long your finger rests before touching the clay.",
+  );
+  await page.getByTestId("clay-response-firm").click();
+  await page.getByTestId("virtual-hand-fingertips").click();
+  await page.getByTestId("touch-hold-time-deliberate").click();
+  expect(
+    await page.evaluate(() =>
+      JSON.parse(
+        localStorage.getItem("handformed:hand-shaping-preferences:v1") ?? "{}",
+      ),
+    ),
+  ).toEqual({
+    clayResponse: "firm",
+    touchHoldTime: "deliberate",
+    virtualHandMode: "fingertips",
+  });
+
+  await expect(page.locator('[data-testid^="base-proportion-"]')).toHaveCount(
+    4,
+  );
+  const previews = page.getByTestId("base-mini-previews");
+  await expect(previews.getByText("FRONT", { exact: true })).toBeVisible();
+  await expect(previews.getByText("SIDE", { exact: true })).toBeVisible();
+  await expect(previews.locator("svg")).toHaveCount(2);
+  expect(
+    await previews.evaluate(
+      (element) => getComputedStyle(element).pointerEvents,
+    ),
+  ).toBe("none");
+  const roundToken = await previews.getAttribute("data-preview-design");
+  await page.getByTestId("cross-section-triangle").click();
+  await expect(previews).not.toHaveAttribute(
+    "data-preview-design",
+    roundToken ?? "",
+  );
+
+  await page
+    .getByTestId("hand-shaping-status")
+    .getByRole("button", { name: "Tutorial", exact: true })
+    .click();
+  await expect(page.getByTestId("base-clay-tutorial")).toContainText(
+    "Hold one finger near the clay to touch it.",
+  );
+  await expect(page.getByTestId("base-clay-tutorial-modal")).toBeVisible();
+  await expect(previews).toHaveCount(1);
+  await page
+    .getByTestId("base-clay-tutorial")
+    .getByRole("button", { name: "Close Hand Shaping tutorial" })
+    .click();
+  await expect(page.getByTestId("base-clay-tutorial-modal")).toHaveCount(0);
+  await expect(previews).toBeVisible();
+
+  const overlaps = async () =>
+    rail.locator("[data-dock-slot]").evaluateAll((elements) => {
+      const rects = elements
+        .filter((element) => {
+          const style = getComputedStyle(element);
+          const rect = element.getBoundingClientRect();
+          return style.display !== "none" && rect.width > 0 && rect.height > 0;
+        })
+        .map((element) => {
+          const rect = element.getBoundingClientRect();
+          return {
+            slot: element.getAttribute("data-dock-slot"),
+            left: rect.left,
+            right: rect.right,
+            top: rect.top,
+            bottom: rect.bottom,
+          };
+        });
+      return rects.flatMap((first, index) =>
+        rects
+          .slice(index + 1)
+          .flatMap((second) =>
+            first.left < second.right &&
+            first.right > second.left &&
+            first.top < second.bottom &&
+            first.bottom > second.top
+              ? [`${first.slot}/${second.slot}`]
+              : [],
+          ),
+      );
+    });
+  expect(await overlaps()).toEqual([]);
+
+  await page.setViewportSize({ width: 700, height: 900 });
+  await expect(page.getByTestId("vase-viewport")).toHaveAttribute(
+    "data-dock-mode",
+    "tray",
+  );
+  expect(await overlaps()).toEqual([]);
+  const editSurface = await page
+    .getByTestId("viewport-edit-surface")
+    .boundingBox();
+  expect(editSurface?.width).toBeGreaterThanOrEqual(390);
+  expect(editSurface?.height).toBeGreaterThanOrEqual(320);
+});
+
 test("Draw Custom adds and drags points with Undo and Redo", async ({
   page,
 }) => {
   await openFreshStudio(page);
   await page.getByTestId("mode-freeform").click();
   await page.getByTestId("cross-section-custom").click();
+  await expect(page.getByTestId("base-contour-layer")).toBeVisible();
+  await page.locator("details.base-precision-panel summary").click();
   await expect(page.getByTestId("custom-cross-section-editor")).toBeVisible();
   await expect(
     page.locator('[data-testid^="cross-section-point-"]'),
@@ -301,7 +685,9 @@ test("Draw Custom adds and drags points with Undo and Redo", async ({
   );
   expect(movedPoint.radiusScale).not.toBe(1);
   await expect(page.getByTestId("vase-mesh")).toHaveCount(0);
-  await expect(page.locator("canvas")).toBeVisible();
+  await expect(
+    page.getByTestId("main-vase-canvas").locator("canvas"),
+  ).toBeVisible();
 
   await page.getByTestId("undo-button").click();
   const undone = await savedDesign(page);
@@ -317,6 +703,141 @@ test("Draw Custom adds and drags points with Undo and Redo", async ({
       (entry: { id: string }) => entry.id === "cross-1",
     ).radiusScale,
   ).toBe(movedPoint.radiusScale);
+});
+
+test("projected Base points and add markers commit one undo step", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("mode-freeform").click();
+  await page.getByTestId("cross-section-custom").click();
+  await expect(page.getByTestId("base-contour-layer")).toBeVisible();
+  await expect
+    .poll(async () =>
+      Number(
+        await page
+          .getByTestId("vase-viewport")
+          .getAttribute("data-camera-elevation"),
+      ),
+    )
+    .toBeGreaterThan(1.4);
+
+  const before = await savedDesign(page);
+  const point = page
+    .getByTestId("base-projected-point-cross-1")
+    .locator("circle");
+  const pointBox = await point.boundingBox();
+  expect(pointBox).not.toBeNull();
+  await page.mouse.move(
+    pointBox!.x + pointBox!.width / 2,
+    pointBox!.y + pointBox!.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(pointBox!.x + pointBox!.width / 2 + 28, pointBox!.y, {
+    steps: 7,
+  });
+  await page.mouse.up();
+  const moved = await savedDesign(page);
+  expect(moved.customCrossSection).not.toEqual(before.customCrossSection);
+  await page.getByTestId("undo-button").click();
+  expect((await savedDesign(page)).customCrossSection).toEqual(
+    before.customCrossSection,
+  );
+  await page.getByTestId("redo-button").click();
+  expect((await savedDesign(page)).customCrossSection).toEqual(
+    moved.customCrossSection,
+  );
+
+  const add = page.getByTestId("base-add-0").locator("circle");
+  const addBox = await add.boundingBox();
+  expect(addBox).not.toBeNull();
+  await page.mouse.move(
+    addBox!.x + addBox!.width / 2,
+    addBox!.y + addBox!.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    addBox!.x + addBox!.width / 2 + 16,
+    addBox!.y + addBox!.height / 2,
+    { steps: 5 },
+  );
+  await page.mouse.up();
+  expect((await savedDesign(page)).customCrossSection).toHaveLength(9);
+  await page.getByTestId("undo-button").click();
+  expect((await savedDesign(page)).customCrossSection).toHaveLength(8);
+});
+
+test("View Cube changes camera views without design history", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  expect(await savedDesign(page)).toBeNull();
+  await page.getByRole("button", { name: "Back View" }).click();
+  await expect
+    .poll(async () =>
+      Number(
+        await page
+          .getByTestId("vase-viewport")
+          .getAttribute("data-camera-azimuth"),
+      ),
+    )
+    .toBeLessThan(-1.4);
+  await page.getByRole("button", { name: "Right View" }).click();
+  await expect
+    .poll(async () =>
+      Math.abs(
+        Number(
+          await page
+            .getByTestId("vase-viewport")
+            .getAttribute("data-camera-azimuth"),
+        ),
+      ),
+    )
+    .toBeLessThan(0.1);
+  expect(await savedDesign(page)).toBeNull();
+});
+
+test("selected Transform handles drag directly and remain undoable", async ({
+  page,
+}) => {
+  await openFreshStudio(page);
+  await page.getByTestId("mode-freeform").click();
+  await page.getByTestId("step-transform").click();
+  await expect(page.getByTestId("transform-twist")).toBeVisible();
+  await expect(page.getByTestId("transform-lean")).toHaveCount(0);
+  await expect
+    .poll(async () =>
+      Math.abs(
+        Number(
+          await page
+            .getByTestId("vase-viewport")
+            .getAttribute("data-camera-elevation"),
+        ),
+      ),
+    )
+    .toBeLessThan(0.2);
+  const handleBox = await page
+    .getByTestId("transform-twist")
+    .locator("circle")
+    .boundingBox();
+  expect(handleBox).not.toBeNull();
+  await page.mouse.move(
+    handleBox!.x + handleBox!.width / 2,
+    handleBox!.y + handleBox!.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    handleBox!.x + handleBox!.width / 2 + 45,
+    handleBox!.y + handleBox!.height / 2,
+    { steps: 8 },
+  );
+  await page.mouse.up();
+  expect((await savedDesign(page)).twist.amount).not.toBe(0);
+  await page.getByTestId("undo-button").click();
+  expect((await savedDesign(page)).twist.amount).toBe(0);
+  await page.getByTestId("transform-tool-lean").click();
+  await expect(page.getByTestId("transform-lean")).toBeVisible();
+  await expect(page.getByTestId("transform-twist")).toHaveCount(0);
 });
 
 test("Body Profile supports arbitrary add and two-axis drag", async ({
@@ -354,8 +875,8 @@ test("Body Profile supports arbitrary add and two-axis drag", async ({
   expect(addedBefore.normalizedHeight).toBeCloseTo(insertedHeight, 2);
 
   const handle = page
-    .getByTestId("body-profile-point-profile-1")
-    .locator("circle");
+    .getByTestId("vase-profile-right-profile-1")
+    .locator(".projected-profile-hit");
   const handleBox = await handle.boundingBox();
   expect(handleBox).not.toBeNull();
   await page.mouse.move(
@@ -397,34 +918,76 @@ test("Body Profile supports arbitrary add and two-axis drag", async ({
   ).toBe(addedAfter.scale);
 });
 
+test("Shape plus markers create and drag as one command", async ({ page }) => {
+  await openFreshStudio(page);
+  await page.getByTestId("next-step").click();
+  const segments = page.locator(".projected-profile-segment-hit");
+  await expect.poll(() => segments.count()).toBeGreaterThan(4);
+  const segmentCount = await segments.count();
+  expect(segmentCount).toBeGreaterThan(4);
+  const insertIndex = await segments.evaluateAll(
+    (lines) =>
+      lines.reduce(
+        (best, line, index) => {
+          const height = Number(
+            (line as SVGLineElement).dataset.profileHeight ?? 0,
+          );
+          const distance = Math.abs(height - 0.38);
+          return distance < best.distance ? { distance, index } : best;
+        },
+        { distance: Number.POSITIVE_INFINITY, index: 0 },
+      ).index,
+  );
+  const add = segments.nth(insertIndex);
+  const segmentPoint = await add.evaluate((line) => ({
+    x: (Number(line.getAttribute("x1")) + Number(line.getAttribute("x2"))) / 2,
+    y: (Number(line.getAttribute("y1")) + Number(line.getAttribute("y2"))) / 2,
+  }));
+  const overlayBounds = await page
+    .getByTestId("projected-profile-overlay")
+    .boundingBox();
+  expect(overlayBounds).not.toBeNull();
+  const startX = overlayBounds!.x + segmentPoint.x;
+  const startY = overlayBounds!.y + segmentPoint.y;
+  await page.mouse.move(startX, startY);
+  await expect(page.getByTestId("projected-profile-add-cursor")).toBeVisible();
+  await page.mouse.down();
+  await page.mouse.move(startX + 30, startY - 24, { steps: 6 });
+  await page.mouse.up();
+  expect((await savedDesign(page)).bodyProfile).toHaveLength(4);
+  await page.getByTestId("undo-button").click();
+  expect((await savedDesign(page)).bodyProfile).toHaveLength(3);
+});
+
 test("Phase 2 saves migrate and invalid saves show a friendly fallback", async ({
   page,
 }) => {
   await openFreshStudio(page);
   await page.getByTestId("mode-freeform").click();
-  await page.getByTestId("cross-section-oval").click();
+  await page.getByTestId("cross-section-round").click();
   await page.evaluate(() => {
     const current = JSON.parse(
-      localStorage.getItem("handformed:vase-design:v6")!,
+      localStorage.getItem("handformed:vase-design:v7")!,
     );
-    const legacy = { ...current };
+    const legacy = { ...current, crossSection: "oval" };
     delete legacy.bodyProfile;
     delete legacy.customCrossSection;
+    delete legacy.baseTransform;
     legacy.schemaVersion = 2;
     localStorage.setItem("handformed:vase-design:v2", JSON.stringify(legacy));
-    localStorage.removeItem("handformed:vase-design:v6");
+    localStorage.removeItem("handformed:vase-design:v7");
   });
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.getByTestId("persistence-notice")).toContainText(
     "upgraded",
   );
-  expect((await savedDesign(page)).schemaVersion).toBe(6);
+  expect((await savedDesign(page)).schemaVersion).toBe(7);
   expect((await savedDesign(page)).crossSection).toBe("oval");
 
   await page.evaluate(() => {
     localStorage.setItem(
-      "handformed:vase-design:v6",
-      JSON.stringify({ schemaVersion: 6, bodyProfile: "invalid" }),
+      "handformed:vase-design:v7",
+      JSON.stringify({ schemaVersion: 7, bodyProfile: "invalid" }),
     );
   });
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -444,19 +1007,23 @@ test("Transform, Surface, Finish, and protected Review purchasing remain functio
   await openFreshStudio(page);
   await page.getByTestId("mode-freeform").click();
   await page.getByTestId("cross-section-custom").click();
-  await page.locator("canvas").evaluate((canvas) => {
-    canvas.dataset.phaseThreeCamera = "preserved";
-  });
+  await page
+    .getByTestId("main-vase-canvas")
+    .locator("canvas")
+    .evaluate((canvas) => {
+      canvas.dataset.phaseThreeCamera = "preserved";
+    });
 
   await page.getByTestId("step-transform").click();
-  await expect(page.locator("canvas")).toHaveAttribute(
-    "data-phase-three-camera",
-    "preserved",
-  );
+  await expect(
+    page.getByTestId("main-vase-canvas").locator("canvas"),
+  ).toHaveAttribute("data-phase-three-camera", "preserved");
   await page.getByTestId("twist-amount").fill("55");
   await page.getByTestId("twist-influence-top").click();
+  await page.getByTestId("transform-tool-lean").click();
   await page.getByTestId("lean-amount").fill("14");
   await page.getByTestId("lean-direction").fill("45");
+  await page.getByTestId("transform-tool-taper").click();
   await page.getByTestId("taper-amount").fill("0.18");
 
   await page.getByTestId("step-surface").click();
@@ -488,7 +1055,7 @@ test("Transform, Surface, Finish, and protected Review purchasing remain functio
   await page.getByTestId("buy-stl").click();
   await expect(page.getByLabel("Delivery email")).toBeVisible();
   await expect(page.getByText(/Missing:/).last()).toBeVisible();
-  expect((await savedDesign(page)).schemaVersion).toBe(6);
+  expect((await savedDesign(page)).schemaVersion).toBe(7);
 });
 
 test("Independent Sides and the separate View toolbar preserve modeling state", async ({
@@ -521,7 +1088,7 @@ test("Independent Sides and the separate View toolbar preserve modeling state", 
   );
   const orbitOverlay = page.getByTestId("orbit-edit-overlay");
   await expect(orbitOverlay).toContainText("ORBIT MODE");
-  const canvas = page.locator("canvas");
+  const canvas = page.getByTestId("main-vase-canvas").locator("canvas");
   const bounds = await canvas.boundingBox();
   const overlayBounds = await orbitOverlay.boundingBox();
   expect(bounds).not.toBeNull();
@@ -610,7 +1177,7 @@ test("Independent Sides and the separate View toolbar preserve modeling state", 
     "edit",
   );
 
-  await page.getByRole("button", { name: "Top" }).click();
+  await page.getByRole("button", { name: "Top View", exact: true }).click();
   await expect(page.getByTestId("body-profile-unavailable")).toContainText(
     "Body Profile is unavailable from Top or Bottom View",
   );
@@ -626,7 +1193,7 @@ test("Local Detail direct dragging commits a stronger protected deformation", as
   await page.getByTestId("next-step").click();
   await page.getByTestId("shape-tool-point").click();
   await page.getByTestId("detail-response-strong").click();
-  const canvas = page.locator("canvas");
+  const canvas = page.getByTestId("main-vase-canvas").locator("canvas");
   const bounds = await canvas.boundingBox();
   expect(bounds).not.toBeNull();
   const beforeOrbit = await savedDesign(page);
@@ -672,7 +1239,7 @@ test("touch Orbit rotates the camera and restores Body Profile", async ({
   await page.getByTestId("next-step").click();
   await page.getByTestId("view-orbit").click();
   const viewport = page.getByTestId("vase-viewport");
-  const canvas = page.locator("canvas");
+  const canvas = page.getByTestId("main-vase-canvas").locator("canvas");
   const bounds = await canvas.boundingBox();
   expect(bounds).not.toBeNull();
   const beforeAzimuth = await viewport.getAttribute("data-camera-azimuth");

@@ -34,6 +34,21 @@ export function pinchPoint(landmarks: GestureLandmark[]): GestureLandmark {
   };
 }
 
+/** Palm center for movement uses only camera-plane x/y landmarks. */
+export function palmCenter(
+  landmarks: GestureLandmark[],
+): Pick<GestureLandmark, "x" | "y"> {
+  const indices = [0, 5, 9, 13, 17];
+  const points = indices
+    .map((index) => landmarks[index])
+    .filter((point): point is GestureLandmark => Boolean(point));
+  if (points.length === 0) return { x: 0.5, y: 0.5 };
+  return {
+    x: points.reduce((sum, point) => sum + point.x, 0) / points.length,
+    y: points.reduce((sum, point) => sum + point.y, 0) / points.length,
+  };
+}
+
 export function normalizedPinchRatio(
   landmarks: GestureLandmark[],
   palmReference = palmSize(landmarks),

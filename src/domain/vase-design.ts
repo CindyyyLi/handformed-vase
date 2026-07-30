@@ -5,7 +5,7 @@ import {
   migrateSideProfilesToAngularField,
 } from "./angular-profile";
 
-export const SCHEMA_VERSION = 6 as const;
+export const SCHEMA_VERSION = 7 as const;
 export const LOCAL_SECTOR_COUNT = 16;
 export const BODY_PROFILE_MIN_POINTS = 2;
 export const BODY_PROFILE_MAX_POINTS = 16;
@@ -112,6 +112,15 @@ export const rimTransformSchema = z.object({
   influence: z.enum(["neck", "upperBody", "wholeBody"]),
   sculptPoints: z.array(rimSculptPointSchema).max(LOCAL_SECTOR_COUNT),
   compatibility: z.enum(["none", "legacyLean"]),
+});
+
+export const baseTransformSchema = z.object({
+  version: z.literal(1),
+  scale: z.object({
+    x: z.number().finite().min(0.55).max(1.6),
+    z: z.number().finite().min(0.55).max(1.6),
+  }),
+  rotation: z.number().finite().min(-180).max(180),
 });
 
 export const vaseRingSchema = z.object({
@@ -347,10 +356,10 @@ const phaseFiveDesignSchema = z
     }
   });
 
-export const vaseDesignSchema = z
+const phaseSixDesignSchema = z
   .object({
     ...phaseFiveDesignSchema.shape,
-    schemaVersion: z.literal(SCHEMA_VERSION),
+    schemaVersion: z.literal(6),
     rim: rimTransformSchema,
   })
   .superRefine((design, context) => {
@@ -429,6 +438,44 @@ export const vaseDesignSchema = z
         path: ["rim", "compatibility"],
         message:
           "Legacy Lean compatibility may only represent the migrated lean.",
+      });
+    }
+  });
+
+export const vaseDesignSchema = z
+  .object({
+    ...phaseFiveDesignSchema.shape,
+    schemaVersion: z.literal(SCHEMA_VERSION),
+    crossSection: z.enum(["round", "oval", "square", "triangle", "custom"]),
+    rim: rimTransformSchema,
+    baseTransform: baseTransformSchema,
+  })
+  .superRefine((design, context) => {
+    const prior = phaseSixDesignSchema.safeParse({
+      ...design,
+      schemaVersion: 6,
+      crossSection:
+        design.crossSection === "triangle" ? "round" : design.crossSection,
+    });
+    if (!prior.success) {
+      prior.error.issues.forEach((issue) =>
+        context.addIssue({
+          code: "custom",
+          path: issue.path,
+          message: issue.message,
+        }),
+      );
+    }
+    if (
+      design.mode === "wheel" &&
+      (design.baseTransform.scale.x !== 1 ||
+        design.baseTransform.scale.z !== 1 ||
+        design.baseTransform.rotation !== 0)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["baseTransform"],
+        message: "Wheel designs must preserve a neutral Base transform.",
       });
     }
   });
@@ -551,6 +598,7 @@ export type LocalOffset = VaseRing["localOffsets"][number];
 export type RimSculptPoint = z.infer<typeof rimSculptPointSchema>;
 export type RimTransform = z.infer<typeof rimTransformSchema>;
 export type RimInfluence = RimTransform["influence"];
+export type BaseTransform = z.infer<typeof baseTransformSchema>;
 
 export function createLocalOffsets(
   source: Array<{ angle: number; radialOffset: number }> = [],
@@ -715,16 +763,18 @@ function phaseFourToPhaseFive(
   });
 }
 
-function phaseFiveToPhaseSix(value: unknown): VaseDesign {
+function phaseFiveToPhaseSix(
+  value: unknown,
+): z.infer<typeof phaseSixDesignSchema> {
   const legacy = phaseFiveDesignSchema.parse(value);
   const offset = {
     x: Math.cos((legacy.lean.direction * Math.PI) / 180) * legacy.lean.amount,
     y: 0,
     z: Math.sin((legacy.lean.direction * Math.PI) / 180) * legacy.lean.amount,
   };
-  return vaseDesignSchema.parse({
+  return phaseSixDesignSchema.parse({
     ...legacy,
-    schemaVersion: SCHEMA_VERSION,
+    schemaVersion: 6,
     rim: {
       version: 1,
       offset,
@@ -737,6 +787,19 @@ function phaseFiveToPhaseSix(value: unknown): VaseDesign {
   });
 }
 
+function phaseSixToPhaseSeven(value: unknown): VaseDesign {
+  const legacy = phaseSixDesignSchema.parse(value);
+  return vaseDesignSchema.parse({
+    ...legacy,
+    schemaVersion: SCHEMA_VERSION,
+    baseTransform: {
+      version: 1,
+      scale: { x: 1, z: 1 },
+      rotation: 0,
+    },
+  });
+}
+
 export function migrateVaseDesign(value: unknown): VaseDesign {
   if (
     typeof value === "object" &&
@@ -744,9 +807,13 @@ export function migrateVaseDesign(value: unknown): VaseDesign {
     "schemaVersion" in value &&
     value.schemaVersion === 1
   ) {
-    return phaseFiveToPhaseSix(
-      phaseFourToPhaseFive(
-        phaseThreeToPhaseFour(phaseTwoToPhaseThree(phaseOneToPhaseTwo(value))),
+    return phaseSixToPhaseSeven(
+      phaseFiveToPhaseSix(
+        phaseFourToPhaseFive(
+          phaseThreeToPhaseFour(
+            phaseTwoToPhaseThree(phaseOneToPhaseTwo(value)),
+          ),
+        ),
       ),
     );
   }
@@ -756,8 +823,12 @@ export function migrateVaseDesign(value: unknown): VaseDesign {
     "schemaVersion" in value &&
     value.schemaVersion === 2
   ) {
-    return phaseFiveToPhaseSix(
-      phaseFourToPhaseFive(phaseThreeToPhaseFour(phaseTwoToPhaseThree(value))),
+    return phaseSixToPhaseSeven(
+      phaseFiveToPhaseSix(
+        phaseFourToPhaseFive(
+          phaseThreeToPhaseFour(phaseTwoToPhaseThree(value)),
+        ),
+      ),
     );
   }
   if (
@@ -766,8 +837,8 @@ export function migrateVaseDesign(value: unknown): VaseDesign {
     "schemaVersion" in value &&
     value.schemaVersion === 3
   ) {
-    return phaseFiveToPhaseSix(
-      phaseFourToPhaseFive(phaseThreeToPhaseFour(value)),
+    return phaseSixToPhaseSeven(
+      phaseFiveToPhaseSix(phaseFourToPhaseFive(phaseThreeToPhaseFour(value))),
     );
   }
   if (
@@ -776,9 +847,19 @@ export function migrateVaseDesign(value: unknown): VaseDesign {
     "schemaVersion" in value &&
     value.schemaVersion === 4
   ) {
-    return phaseFiveToPhaseSix(phaseFourToPhaseFive(value));
+    return phaseSixToPhaseSeven(
+      phaseFiveToPhaseSix(phaseFourToPhaseFive(value)),
+    );
   }
-  return phaseFiveToPhaseSix(value);
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "schemaVersion" in value &&
+    value.schemaVersion === 6
+  ) {
+    return phaseSixToPhaseSeven(value);
+  }
+  return phaseSixToPhaseSeven(phaseFiveToPhaseSix(value));
 }
 
 export function parseVaseDesign(value: unknown): VaseDesign {
@@ -790,7 +871,8 @@ export function parseVaseDesign(value: unknown): VaseDesign {
       value.schemaVersion === 2 ||
       value.schemaVersion === 3 ||
       value.schemaVersion === 4 ||
-      value.schemaVersion === 5)
+      value.schemaVersion === 5 ||
+      value.schemaVersion === 6)
   ) {
     return migrateVaseDesign(value);
   }

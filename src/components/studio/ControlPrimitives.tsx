@@ -137,8 +137,8 @@ export function OptionCards<T extends string>({
     <fieldset>
       <legend className="sr-only">{label}</legend>
       <div
-        className="grid gap-2"
-        style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
+        className={`option-card-grid option-card-grid-${columns}`}
+        data-columns={columns}
       >
         {options.map((option) => (
           <button

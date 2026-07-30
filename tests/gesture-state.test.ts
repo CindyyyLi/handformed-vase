@@ -16,6 +16,7 @@ function sample(
     confidence: 0.95,
     openPalm: false,
     orbitAllowed: false,
+    leanAllowed: false,
     engageThreshold: 0.3,
     releaseThreshold: 0.44,
     ...update,
@@ -25,6 +26,20 @@ function sample(
 function engage(machine: GestureHandStateMachine, start = 1_000) {
   return Array.from({ length: GESTURE_CONFIG.stablePinchFrames }, (_, index) =>
     machine.update(sample(start + index * 16, { pinchRatio: 0.2 })),
+  );
+}
+
+function holdOpenPalm(
+  machine: GestureHandStateMachine,
+  start: number,
+  update: Partial<GestureStateSample>,
+) {
+  machine.update(sample(start, { openPalm: true, ...update }));
+  return machine.update(
+    sample(start + GESTURE_CONFIG.openPalmDwellMs, {
+      openPalm: true,
+      ...update,
+    }),
   );
 }
 
@@ -137,19 +152,7 @@ describe("Version 6 gesture state machine", () => {
       ).not.toBe("begin-orbit");
     }
     const inside = new GestureHandStateMachine();
-    let result = inside.update(sample(2_000));
-    for (
-      let index = 0;
-      index < GESTURE_CONFIG.stableOpenPalmFrames;
-      index += 1
-    ) {
-      result = inside.update(
-        sample(2_016 + index * 16, {
-          openPalm: true,
-          orbitAllowed: true,
-        }),
-      );
-    }
+    const result = holdOpenPalm(inside, 2_000, { orbitAllowed: true });
     expect(result).toMatchObject({ state: "Orbiting", event: "begin-orbit" });
     expect(
       inside.update(sample(2_200, { openPalm: false, orbitAllowed: true })),
@@ -158,21 +161,26 @@ describe("Version 6 gesture state machine", () => {
 
   it("cancels an active Open Palm Orbit without emitting a drag event", () => {
     const machine = new GestureHandStateMachine();
-    for (
-      let index = 0;
-      index < GESTURE_CONFIG.stableOpenPalmFrames;
-      index += 1
-    ) {
-      machine.update(
-        sample(1_000 + index * 16, {
-          openPalm: true,
-          orbitAllowed: true,
-        }),
-      );
-    }
+    holdOpenPalm(machine, 1_000, { orbitAllowed: true });
     expect(machine.cancel()).toMatchObject({
       state: "Cancelled",
       event: "end-orbit",
     });
+  });
+
+  it("allows Palm Lean only in Lean and gives Orbit priority", () => {
+    const lean = new GestureHandStateMachine();
+    let result = holdOpenPalm(lean, 1_000, { leanAllowed: true });
+    expect(result).toMatchObject({ state: "Leaning", event: "begin-lean" });
+    expect(
+      lean.update(sample(1_200, { openPalm: false, leanAllowed: true })),
+    ).toMatchObject({ state: "Hover", event: "end-lean" });
+
+    const orbit = new GestureHandStateMachine();
+    result = holdOpenPalm(orbit, 2_000, {
+      leanAllowed: true,
+      orbitAllowed: true,
+    });
+    expect(result.event).toBe("begin-orbit");
   });
 });

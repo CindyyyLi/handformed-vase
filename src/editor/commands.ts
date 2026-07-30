@@ -38,6 +38,12 @@ export type EditorCommand =
   | { type: "SET_CROSS_SECTION"; crossSection: CrossSection }
   | { type: "SET_CORNER_RADIUS"; cornerRadius: number }
   | {
+      type: "SET_BASE_PROPORTIONS";
+      scaleX?: number;
+      scaleZ?: number;
+      rotation?: number;
+    }
+  | {
       type: "SET_PROFILE_SYMMETRY";
       symmetry: VaseDesign["profileSymmetry"];
       mergeStrategy?: "average" | "left" | "right";
@@ -74,6 +80,10 @@ export type EditorCommand =
       pointId: string;
       angle?: number;
       radiusScale?: number;
+    }
+  | {
+      type: "SET_CROSS_SECTION_POINTS";
+      points: CustomCrossSectionPoint[];
     }
   | { type: "DELETE_CROSS_SECTION_POINT"; pointId: string }
   | { type: "RESET_CROSS_SECTION" }
@@ -179,7 +189,7 @@ export type DesignCommand = Exclude<
 >;
 
 const TAU = Math.PI * 2;
-const PROFILE_HEIGHT_GAP = 0.015;
+export const BODY_PROFILE_HEIGHT_GAP = 0.015;
 const SECTION_ANGLE_GAP = TAU / 128;
 
 const clamp = (value: number, minimum: number, maximum: number): number =>
@@ -257,6 +267,10 @@ function withMaximumWidth(design: VaseDesign): VaseDesign {
     design.crossSection === "custom"
       ? Math.max(...design.customCrossSection.map((point) => point.radiusScale))
       : 1;
+  const baseTransformMaximum = Math.max(
+    design.baseTransform.scale.x,
+    design.baseTransform.scale.z,
+  );
   const localMaximum = Math.max(
     0,
     ...design.rings.flatMap((ring) =>
@@ -274,6 +288,7 @@ function withMaximumWidth(design: VaseDesign): VaseDesign {
       30,
       (profileMaximum *
         sectionMaximum *
+        baseTransformMaximum *
         taperMaximum *
         Math.max(design.rim.scale.x, design.rim.scale.z) +
         localMaximum +
@@ -321,7 +336,15 @@ function replaceCrossSection(
   if (design.mode === "wheel" || design.crossSection === crossSection) {
     return design;
   }
-  return withMaximumWidth({ ...design, crossSection });
+  return withMaximumWidth({
+    ...design,
+    crossSection,
+    baseTransform: {
+      ...design.baseTransform,
+      scale: { x: 1, z: 1 },
+      rotation: 0,
+    },
+  });
 }
 
 function addBodyProfilePoint(
@@ -346,14 +369,14 @@ function addBodyProfilePoint(
   }
   const normalizedHeight = clamp(
     requested.normalizedHeight,
-    PROFILE_HEIGHT_GAP,
-    1 - PROFILE_HEIGHT_GAP,
+    BODY_PROFILE_HEIGHT_GAP,
+    1 - BODY_PROFILE_HEIGHT_GAP,
   );
   if (
     profile.some(
       (point) =>
         Math.abs(point.normalizedHeight - normalizedHeight) <
-        PROFILE_HEIGHT_GAP,
+        BODY_PROFILE_HEIGHT_GAP,
     )
   ) {
     return design;
@@ -423,11 +446,13 @@ function moveBodyProfilePoint(
   const current = profile[index];
   const isEndpoint = index === 0 || index === profile.length - 1;
   const lower =
-    index === 0 ? 0 : profile[index - 1].normalizedHeight + PROFILE_HEIGHT_GAP;
+    index === 0
+      ? 0
+      : profile[index - 1].normalizedHeight + BODY_PROFILE_HEIGHT_GAP;
   const upper =
     index === profile.length - 1
       ? 1
-      : profile[index + 1].normalizedHeight - PROFILE_HEIGHT_GAP;
+      : profile[index + 1].normalizedHeight - BODY_PROFILE_HEIGHT_GAP;
   const minimumScale = Math.max(10, design.wallThickness + 6);
   const next = {
     ...current,
@@ -611,6 +636,51 @@ function moveCrossSectionPoint(
   });
 }
 
+function setCrossSectionPoints(
+  design: VaseDesign,
+  requested: CustomCrossSectionPoint[],
+): VaseDesign {
+  if (requested.length !== design.customCrossSection.length) return design;
+  const currentIds = new Set(
+    design.customCrossSection.map((point) => point.id),
+  );
+  if (
+    requested.some((point) => !currentIds.has(point.id)) ||
+    new Set(requested.map((point) => point.id)).size !== requested.length
+  ) {
+    return design;
+  }
+  const points = requested
+    .map((point) => ({
+      ...point,
+      angle: normalizeAngle(point.angle),
+      radiusScale: clamp(point.radiusScale, 0.35, 1.6),
+    }))
+    .sort((first, second) => first.angle - second.angle);
+  const ordered = points.every((point, index) => {
+    const next = points[(index + 1) % points.length];
+    const gap =
+      index === points.length - 1
+        ? next.angle + TAU - point.angle
+        : next.angle - point.angle;
+    return gap >= SECTION_ANGLE_GAP;
+  });
+  if (!ordered) return design;
+  if (
+    points.every((point, index) => {
+      const current = design.customCrossSection[index];
+      return (
+        current?.id === point.id &&
+        current.angle === point.angle &&
+        current.radiusScale === point.radiusScale
+      );
+    })
+  ) {
+    return design;
+  }
+  return withMaximumWidth({ ...design, customCrossSection: points });
+}
+
 export function applyDesignCommand(
   design: VaseDesign,
   command: DesignCommand,
@@ -635,6 +705,11 @@ export function applyDesignCommand(
               )
             : design.bodyProfile,
         crossSection: "round",
+        baseTransform: {
+          ...design.baseTransform,
+          scale: { x: 1, z: 1 },
+          rotation: 0,
+        },
         twist: { ...design.twist, amount: 0 },
         rim: {
           ...design.rim,
@@ -663,10 +738,32 @@ export function applyDesignCommand(
       return replaceCrossSection(design, command.crossSection);
 
     case "SET_CORNER_RADIUS":
-      if (design.mode === "wheel" || design.crossSection !== "square") {
+      if (
+        design.mode === "wheel" ||
+        (design.crossSection !== "square" && design.crossSection !== "triangle")
+      ) {
         return design;
       }
       return { ...design, cornerRadius: clamp(command.cornerRadius, 3, 24) };
+
+    case "SET_BASE_PROPORTIONS":
+      if (design.mode === "wheel" || design.crossSection === "custom") {
+        return design;
+      }
+      return withMaximumWidth({
+        ...design,
+        baseTransform: {
+          ...design.baseTransform,
+          scale: {
+            x: clamp(command.scaleX ?? design.baseTransform.scale.x, 0.55, 1.6),
+            z: clamp(command.scaleZ ?? design.baseTransform.scale.z, 0.55, 1.6),
+          },
+          rotation:
+            command.rotation === undefined
+              ? design.baseTransform.rotation
+              : Math.max(-180, Math.min(180, command.rotation)),
+        },
+      });
 
     case "SET_PROFILE_SYMMETRY": {
       if (
@@ -760,6 +857,10 @@ export function applyDesignCommand(
     case "MOVE_CROSS_SECTION_POINT":
       if (design.mode === "wheel") return design;
       return moveCrossSectionPoint(design, command);
+
+    case "SET_CROSS_SECTION_POINTS":
+      if (design.mode === "wheel") return design;
+      return setCrossSectionPoints(design, command.points);
 
     case "DELETE_CROSS_SECTION_POINT":
       if (

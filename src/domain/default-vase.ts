@@ -29,6 +29,11 @@ export function createDefaultVaseDesign(): VaseDesign {
     baseThickness: 4,
     crossSection: "round",
     cornerRadius: 9,
+    baseTransform: {
+      version: 1,
+      scale: { x: 1, z: 1 },
+      rotation: 0,
+    },
     bodyProfile,
     profileSymmetry: "symmetric",
     angularBodyProfiles: createAngularBodyProfiles(bodyProfile),

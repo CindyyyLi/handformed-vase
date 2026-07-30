@@ -8,6 +8,7 @@ export interface GestureStateSample {
   confidence: number;
   openPalm: boolean;
   orbitAllowed: boolean;
+  leanAllowed: boolean;
   engageThreshold: number;
   releaseThreshold: number;
 }
@@ -20,12 +21,17 @@ export type GestureStateEvent =
   | "cancel-drag"
   | "begin-orbit"
   | "update-orbit"
-  | "end-orbit";
+  | "end-orbit"
+  | "begin-lean"
+  | "update-lean"
+  | "end-lean";
 
 export interface GestureStateResult {
   state: GestureInteractionState;
   event: GestureStateEvent;
   handLost: boolean;
+  openPalmDwellProgress: number;
+  leanArmed: boolean;
 }
 
 export class GestureHandStateMachine {
@@ -33,11 +39,34 @@ export class GestureHandStateMachine {
   private lastSeenAt = 0;
   private pinchFrames = 0;
   private releaseFrames = 0;
-  private openPalmFrames = 0;
+  private openPalmStartedAt: number | null = null;
   private requiresFreshRelease = false;
 
   get state(): GestureInteractionState {
     return this.current;
+  }
+
+  private result(
+    event: GestureStateEvent,
+    handLost: boolean,
+    timestampMs = this.lastSeenAt,
+  ): GestureStateResult {
+    const dwell =
+      this.openPalmStartedAt === null
+        ? 0
+        : Math.min(
+            1,
+            Math.max(0, timestampMs - this.openPalmStartedAt) /
+              GESTURE_CONFIG.openPalmDwellMs,
+          );
+    return {
+      state: this.current,
+      event,
+      handLost,
+      openPalmDwellProgress:
+        this.current === "Leaning" || this.current === "Orbiting" ? 1 : dwell,
+      leanArmed: this.current === "Leaning",
+    };
   }
 
   update(sample: GestureStateSample): GestureStateResult {
@@ -47,7 +76,7 @@ export class GestureHandStateMachine {
     ) {
       const missingFor = Math.max(0, sample.timestampMs - this.lastSeenAt);
       if (missingFor <= GESTURE_CONFIG.briefLossMs) {
-        return { state: this.current, event: "none", handLost: false };
+        return this.result("none", false, sample.timestampMs);
       }
       if (
         this.current === "Dragging" &&
@@ -56,22 +85,24 @@ export class GestureHandStateMachine {
         this.current = "Cancelled";
         this.requiresFreshRelease = true;
         this.resetCounters();
-        return {
-          state: this.current,
-          event: "cancel-drag",
-          handLost: true,
-        };
+        return this.result("cancel-drag", true, sample.timestampMs);
       }
       if (this.current === "Orbiting") {
         this.current = "Lost";
         this.requiresFreshRelease = true;
         this.resetCounters();
-        return { state: this.current, event: "end-orbit", handLost: true };
+        return this.result("end-orbit", true, sample.timestampMs);
+      }
+      if (this.current === "Leaning") {
+        this.current = "Lost";
+        this.requiresFreshRelease = true;
+        this.resetCounters();
+        return this.result("end-lean", true, sample.timestampMs);
       }
       if (missingFor >= GESTURE_CONFIG.handLostMs) {
         this.current = "Lost";
       }
-      return { state: this.current, event: "none", handLost: true };
+      return this.result("none", true, sample.timestampMs);
     }
 
     const returning = this.current === "Lost" || this.current === "Cancelled";
@@ -91,7 +122,7 @@ export class GestureHandStateMachine {
         this.requiresFreshRelease = false;
         this.releaseFrames = 0;
       }
-      return { state: this.current, event: "none", handLost: false };
+      return this.result("none", false, sample.timestampMs);
     }
 
     if (this.current === "Dragging") {
@@ -99,29 +130,53 @@ export class GestureHandStateMachine {
       if (this.releaseFrames >= GESTURE_CONFIG.stableReleaseFrames) {
         this.current = "Released";
         this.releaseFrames = 0;
-        return { state: this.current, event: "commit-drag", handLost: false };
+        return this.result("commit-drag", false, sample.timestampMs);
       }
-      return { state: this.current, event: "update-drag", handLost: false };
+      return this.result("update-drag", false, sample.timestampMs);
     }
 
     if (this.current === "Orbiting") {
       if (!sample.orbitAllowed || !sample.openPalm) {
         this.current = "Hover";
-        this.openPalmFrames = 0;
-        return { state: this.current, event: "end-orbit", handLost: false };
+        this.openPalmStartedAt = null;
+        this.requiresFreshRelease = true;
+        return this.result("end-orbit", false, sample.timestampMs);
       }
-      return { state: this.current, event: "update-orbit", handLost: false };
+      return this.result("update-orbit", false, sample.timestampMs);
+    }
+
+    if (this.current === "Leaning") {
+      if (!sample.leanAllowed || !sample.openPalm) {
+        this.current = "Hover";
+        this.openPalmStartedAt = null;
+        this.requiresFreshRelease = true;
+        return this.result("end-lean", false, sample.timestampMs);
+      }
+      return this.result("update-lean", false, sample.timestampMs);
     }
 
     if (this.current === "Released") this.current = "Hover";
     if (this.current === "Idle") this.current = "Hover";
 
-    this.openPalmFrames =
-      sample.orbitAllowed && sample.openPalm ? this.openPalmFrames + 1 : 0;
-    if (this.openPalmFrames >= GESTURE_CONFIG.stableOpenPalmFrames) {
-      this.current = "Orbiting";
-      this.openPalmFrames = 0;
-      return { state: this.current, event: "begin-orbit", handLost: false };
+    const palmEligible =
+      (sample.orbitAllowed || sample.leanAllowed) && sample.openPalm;
+    if (!palmEligible) {
+      this.openPalmStartedAt = null;
+    } else if (this.openPalmStartedAt === null) {
+      this.openPalmStartedAt = sample.timestampMs;
+    }
+    if (
+      this.openPalmStartedAt !== null &&
+      sample.timestampMs - this.openPalmStartedAt >=
+        GESTURE_CONFIG.openPalmDwellMs
+    ) {
+      this.current = sample.orbitAllowed ? "Orbiting" : "Leaning";
+      this.openPalmStartedAt = null;
+      return this.result(
+        sample.orbitAllowed ? "begin-orbit" : "begin-lean",
+        false,
+        sample.timestampMs,
+      );
     }
 
     if (pinching) {
@@ -132,13 +187,13 @@ export class GestureHandStateMachine {
           : "Armed";
       if (this.current === "Dragging") {
         this.pinchFrames = 0;
-        return { state: this.current, event: "begin-drag", handLost: false };
+        return this.result("begin-drag", false, sample.timestampMs);
       }
     } else {
       this.pinchFrames = 0;
       this.current = "Hover";
     }
-    return { state: this.current, event: "none", handLost: false };
+    return this.result("none", false, sample.timestampMs);
   }
 
   cancel(): GestureStateResult {
@@ -147,11 +202,13 @@ export class GestureHandStateMachine {
         ? "cancel-drag"
         : this.current === "Orbiting"
           ? "end-orbit"
-          : "none";
+          : this.current === "Leaning"
+            ? "end-lean"
+            : "none";
     this.current = "Cancelled";
     this.requiresFreshRelease = true;
     this.resetCounters();
-    return { state: this.current, event, handLost: false };
+    return this.result(event, false);
   }
 
   reset(): void {
@@ -164,6 +221,6 @@ export class GestureHandStateMachine {
   private resetCounters(): void {
     this.pinchFrames = 0;
     this.releaseFrames = 0;
-    this.openPalmFrames = 0;
+    this.openPalmStartedAt = null;
   }
 }

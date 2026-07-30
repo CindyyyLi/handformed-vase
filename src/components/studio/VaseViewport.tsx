@@ -13,16 +13,54 @@ import type {
 } from "@/input/interaction-controller";
 import { localDetailRadialDelta } from "@/input/modeling-interactions";
 import {
+  computeOrbitCardPlacement,
+  type OrbitCardPlacement,
+} from "@/input/orbit-card-placement";
+import {
   ViewportInteractionBridge,
+  type ProjectedHoverState,
   type SurfaceRegion,
   type ViewportGestureTarget,
   type ViewportProbeResult,
 } from "@/input/viewport-bridge";
 import { GESTURE_CONFIG } from "@/gesture/config";
+import type {
+  BaseClayFeedback,
+  ClayResponse,
+  DwellDuration,
+  HandShapingRuntimeState,
+  VirtualHandMode,
+} from "@/gesture/base-clay-types";
+import type { VirtualHandStore } from "@/gesture/virtual-hand-store";
+import { viewportDockMode } from "@/layout/viewport-docking";
+import { baseOutlineDiameterMm, computeBaseFitZoom } from "@/render/base-fit";
+import { gestureLatencyMonitor } from "@/gesture/latency-monitor";
 import { finishStops, MATERIAL_PRESETS } from "@/render/material-presets";
+import {
+  BASE_PREVIEW_CAMERAS,
+  BASE_PREVIEW_INTERVAL_MS,
+  basePreviewSilhouette,
+  basePreviewDesignToken,
+  shouldRenderBasePreviews,
+  type BasePreviewView,
+} from "@/render/base-previews";
 import { ContactShadows, Grid, Line, OrbitControls } from "@react-three/drei";
-import { Canvas, type ThreeEvent, useThree } from "@react-three/fiber";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Canvas,
+  type ThreeEvent,
+  useFrame,
+  useThree,
+} from "@react-three/fiber";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentProps,
+} from "react";
 import {
   BufferGeometry,
   Color,
@@ -32,15 +70,31 @@ import {
   SRGBColorSpace,
   Vector2,
   Vector3,
+  OrthographicCamera,
 } from "three";
 import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
-import type { RimMode, ShapeTool } from "./StepPanel";
+import type { RimMode, ShapeTool, TransformTool } from "./StepPanel";
 import { BodyProfileOverlay } from "./BodyProfileOverlay";
-import { RimSculptHandles } from "./RimSculptHandles";
+import { BaseContourOverlay } from "./BaseContourOverlay";
+import {
+  RimSculptHandles,
+  type RimInteractionFeedback,
+} from "./RimSculptHandles";
+import { ViewCube } from "./ViewCube";
+import type { StudioStep } from "./StudioHeader";
+import { TransformOverlay } from "./TransformOverlay";
+import {
+  ProjectedProfileOverlay,
+  ProjectedProfileProjector,
+  type ProjectedProfileSnapshot,
+} from "./ProjectedProfileControls";
+import { BaseClayTutorial } from "./BaseClayTutorial";
+import { OptionCards, SegmentedControl } from "./ControlPrimitives";
 
 export type { SurfaceRegion } from "@/input/viewport-bridge";
 
-export type ViewPreset = "front" | "side" | "top" | "reset";
+export type ViewPreset =
+  "front" | "back" | "left" | "right" | "side" | "top" | "reset";
 
 export interface CameraView {
   azimuth: number;
@@ -115,8 +169,10 @@ function VaseModel({
   createLocalDetailCommand,
   onLocalDetailLimit,
   interactionController,
+  meshData,
 }: {
   design: VaseDesign;
+  meshData: ReturnType<typeof generateVaseMesh>;
   selectedRing: number;
   selectedSector: number;
   shapeTool: ShapeTool;
@@ -131,10 +187,6 @@ function VaseModel({
   onLocalDetailLimit: () => void;
   interactionController: InteractionController;
 }) {
-  const meshData = useMemo(
-    () => generateVaseMesh(design, { quality: "preview" }),
-    [design],
-  );
   const dragState = useRef<DragState | null>(null);
   const geometry = useMemo(() => {
     const next = new BufferGeometry();
@@ -318,6 +370,137 @@ function VaseModel({
   );
 }
 
+function BaseMiniPreviews({
+  design,
+  meshData,
+}: {
+  design: VaseDesign;
+  meshData: ReturnType<typeof generateVaseMesh>;
+}) {
+  const rootRef = useRef<HTMLElement | null>(null);
+  const latestRef = useRef({ design, meshData });
+  const [snapshot, setSnapshot] = useState({ design, meshData });
+  const [intersecting, setIntersecting] = useState(true);
+  const [documentVisible, setDocumentVisible] = useState(true);
+  const lastUpdateRef = useRef(0);
+  const timerRef = useRef<number | null>(null);
+  useEffect(() => {
+    latestRef.current = { design, meshData };
+  }, [design, meshData]);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) =>
+      setIntersecting(entry?.isIntersecting ?? false),
+    );
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const visibilityChange = () => setDocumentVisible(!document.hidden);
+    visibilityChange();
+    document.addEventListener("visibilitychange", visibilityChange);
+    return () =>
+      document.removeEventListener("visibilitychange", visibilityChange);
+  }, []);
+
+  const rendering = shouldRenderBasePreviews({
+    documentVisible,
+    intersecting,
+    collapsed: false,
+  });
+  useEffect(() => {
+    if (!rendering) return;
+    const elapsed = performance.now() - lastUpdateRef.current;
+    const update = () => {
+      timerRef.current = null;
+      lastUpdateRef.current = performance.now();
+      setSnapshot(latestRef.current);
+    };
+    if (elapsed >= BASE_PREVIEW_INTERVAL_MS) update();
+    else {
+      timerRef.current = window.setTimeout(
+        update,
+        BASE_PREVIEW_INTERVAL_MS - elapsed,
+      );
+    }
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    };
+  }, [design, meshData, rendering]);
+
+  const token = basePreviewDesignToken(snapshot.design);
+  const silhouettes = useMemo(
+    () => ({
+      front: basePreviewSilhouette(snapshot.meshData, "front"),
+      side: basePreviewSilhouette(snapshot.meshData, "side"),
+    }),
+    [snapshot.meshData],
+  );
+  const previewColor = FILAMENT_COLORS[snapshot.design.color];
+  return (
+    <aside
+      aria-label="Live Base reference previews"
+      className="base-mini-previews"
+      data-preview-design={token}
+      data-rendering={rendering ? "active" : "paused"}
+      data-testid="base-mini-previews"
+      ref={rootRef}
+    >
+      {(
+        Object.entries(BASE_PREVIEW_CAMERAS) as Array<
+          [BasePreviewView, (typeof BASE_PREVIEW_CAMERAS)[BasePreviewView]]
+        >
+      ).map(([view, camera]) => (
+        <figure data-preview-view={view} key={view}>
+          {rendering ? (
+            <svg
+              aria-label={`${camera.label} live vase preview`}
+              preserveAspectRatio="xMidYMid meet"
+              role="img"
+              viewBox="0 0 100 136"
+            >
+              <path
+                className="base-preview-shadow"
+                d={silhouettes[view]}
+                transform="translate(1.5 1.5)"
+              />
+              <path
+                className="base-preview-silhouette"
+                d={silhouettes[view]}
+                fill={previewColor}
+              />
+            </svg>
+          ) : null}
+          <figcaption>{camera.label}</figcaption>
+        </figure>
+      ))}
+    </aside>
+  );
+}
+
+function MainRenderProbe() {
+  useFrame(() => gestureLatencyMonitor.markRendered(performance.now()));
+  return null;
+}
+
+function LiveBaseContourOverlay({
+  feedbackStore,
+  ...props
+}: Omit<ComponentProps<typeof BaseContourOverlay>, "clayFeedback"> & {
+  feedbackStore: VirtualHandStore;
+}) {
+  const feedback = useSyncExternalStore(
+    feedbackStore.subscribe,
+    feedbackStore.getSnapshot,
+    feedbackStore.getServerSnapshot,
+  );
+  return <BaseContourOverlay {...props} clayFeedback={feedback} />;
+}
+
 function CameraRig({
   orbitActive,
   autoRotate,
@@ -332,7 +515,8 @@ function CameraRig({
   onCameraViewChange: (view: CameraView) => void;
 }) {
   const controls = useRef<OrbitControlsImpl | null>(null);
-  const { camera } = useThree();
+  const transition = useRef<number | null>(null);
+  const { camera, invalidate } = useThree();
 
   const reportView = useCallback(() => {
     const horizontal = Math.hypot(camera.position.x, camera.position.z);
@@ -346,16 +530,58 @@ function CameraRig({
   useEffect(() => {
     const positions: Record<ViewPreset, [number, number, number]> = {
       front: [0, 0.35, 5.2],
+      back: [0, 0.35, -5.2],
+      left: [-5.2, 0.35, 0],
+      right: [5.2, 0.35, 0],
       side: [5.2, 0.35, 0],
       top: [0, 5.7, 0.001],
       reset: [3.5, 1.4, 4.5],
     };
-    camera.position.set(...positions[viewRequest.preset]);
-    camera.up.set(0, 1, 0);
-    controls.current?.target.set(0, 0, 0);
-    controls.current?.update();
-    reportView();
-  }, [camera, reportView, viewRequest]);
+    if (transition.current !== null) cancelAnimationFrame(transition.current);
+    const targetPosition = new Vector3(...positions[viewRequest.preset]);
+    const targetUp =
+      viewRequest.preset === "top"
+        ? new Vector3(0, 0, -1)
+        : new Vector3(0, 1, 0);
+    const reducedMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
+    const apply = (amount: number) => {
+      camera.position.lerp(targetPosition, amount);
+      camera.up.lerp(targetUp, amount).normalize();
+      controls.current?.target.set(0, 0, 0);
+      controls.current?.update();
+      reportView();
+      invalidate();
+    };
+    if (reducedMotion) {
+      camera.position.copy(targetPosition);
+      camera.up.copy(targetUp);
+      apply(1);
+      return;
+    }
+    const startedAt = performance.now();
+    const fromPosition = camera.position.clone();
+    const fromUp = camera.up.clone();
+    const animate = (now: number) => {
+      const progress = Math.min(1, (now - startedAt) / 320);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      camera.position.copy(fromPosition).lerp(targetPosition, eased);
+      camera.up.copy(fromUp).lerp(targetUp, eased).normalize();
+      controls.current?.target.set(0, 0, 0);
+      controls.current?.update();
+      reportView();
+      invalidate();
+      transition.current = progress < 1 ? requestAnimationFrame(animate) : null;
+    };
+    transition.current = requestAnimationFrame(animate);
+    return () => {
+      if (transition.current !== null) {
+        cancelAnimationFrame(transition.current);
+        transition.current = null;
+      }
+    };
+  }, [camera, invalidate, reportView, viewRequest]);
 
   useEffect(() => {
     if (gestureOrbitRequest.nonce === 0) return;
@@ -403,6 +629,128 @@ function CameraRig({
   );
 }
 
+function BaseCameraFit({
+  active,
+  design,
+  fitNonce,
+  interactionActive,
+  onCameraViewChange,
+}: {
+  active: boolean;
+  design: VaseDesign;
+  fitNonce: number;
+  interactionActive: boolean;
+  onCameraViewChange: (view: CameraView) => void;
+}) {
+  const { camera, invalidate, size } = useThree();
+  const cameraRef = useRef(camera);
+  const animationRef = useRef<number | null>(null);
+  const lastSizeRef = useRef({ width: 0, height: 0 });
+  const lastPresetRef = useRef<string | null>(null);
+  const lastFitNonceRef = useRef(-1);
+  const previousActiveRef = useRef(false);
+
+  useEffect(() => {
+    cameraRef.current = camera;
+  }, [camera]);
+
+  useEffect(() => {
+    const fitCamera = cameraRef.current;
+    if (!(fitCamera instanceof OrthographicCamera)) return;
+    const wasActive = previousActiveRef.current;
+    previousActiveRef.current = active;
+    if (!active) {
+      if (wasActive) {
+        fitCamera.zoom = 174;
+        fitCamera.updateProjectionMatrix();
+        invalidate();
+        const horizontal = Math.hypot(
+          fitCamera.position.x,
+          fitCamera.position.z,
+        );
+        onCameraViewChange({
+          azimuth: Math.atan2(fitCamera.position.z, fitCamera.position.x),
+          elevation: Math.atan2(fitCamera.position.y, horizontal),
+          zoom: fitCamera.zoom,
+        });
+      }
+      return;
+    }
+    if (interactionActive) return;
+    const diameter = baseOutlineDiameterMm(design);
+    const lastSize = lastSizeRef.current;
+    const majorResize =
+      lastSize.width === 0 ||
+      Math.abs(lastSize.width - size.width) >= 40 ||
+      Math.abs(lastSize.height - size.height) >= 40;
+    const presetKey = `${design.crossSection}:${design.cornerRadius}`;
+    const presetChanged = lastPresetRef.current !== presetKey;
+    const explicitlyRequested = lastFitNonceRef.current !== fitNonce;
+    lastSizeRef.current = { width: size.width, height: size.height };
+    lastPresetRef.current = presetKey;
+    lastFitNonceRef.current = fitNonce;
+    if (!majorResize && !presetChanged && !explicitlyRequested) {
+      return;
+    }
+
+    const targetZoom = computeBaseFitZoom({
+      safeWidth: size.width,
+      safeHeight: size.height,
+      outlineDiameterMm: diameter,
+    });
+    const startZoom = fitCamera.zoom;
+    if (animationRef.current !== null)
+      cancelAnimationFrame(animationRef.current);
+    const reducedMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
+    const report = () => {
+      const horizontal = Math.hypot(fitCamera.position.x, fitCamera.position.z);
+      onCameraViewChange({
+        azimuth: Math.atan2(fitCamera.position.z, fitCamera.position.x),
+        elevation: Math.atan2(fitCamera.position.y, horizontal),
+        zoom: fitCamera.zoom,
+      });
+    };
+    if (reducedMotion || Math.abs(startZoom - targetZoom) < 0.5) {
+      fitCamera.zoom = targetZoom;
+      fitCamera.updateProjectionMatrix();
+      invalidate();
+      report();
+      return;
+    }
+    const startedAt = performance.now();
+    const animate = (now: number) => {
+      const progress = Math.min(1, (now - startedAt) / 280);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      fitCamera.zoom = startZoom + (targetZoom - startZoom) * eased;
+      fitCamera.updateProjectionMatrix();
+      invalidate();
+      report();
+      if (progress < 1) animationRef.current = requestAnimationFrame(animate);
+      else {
+        animationRef.current = null;
+      }
+    };
+    animationRef.current = requestAnimationFrame(animate);
+    return () => {
+      if (animationRef.current !== null)
+        cancelAnimationFrame(animationRef.current);
+      animationRef.current = null;
+    };
+  }, [
+    active,
+    design,
+    fitNonce,
+    interactionActive,
+    invalidate,
+    onCameraViewChange,
+    size.height,
+    size.width,
+  ]);
+  return null;
+}
+
 export interface GestureOrbitRequest {
   deltaAzimuth: number;
   deltaElevation: number;
@@ -423,7 +771,7 @@ function GestureViewportResolver({
   useEffect(
     () =>
       bridge.register(
-        (clientX, clientY) => {
+        (clientX, clientY, options = {}) => {
           const bounds = gl.domElement.getBoundingClientRect();
           const pointer = new Vector2(
             ((clientX - bounds.left) / bounds.width) * 2 - 1,
@@ -434,6 +782,8 @@ function GestureViewportResolver({
             const target = object.userData.gestureTarget as
               ViewportGestureTarget | undefined;
             if (!target) return;
+            if (options.targetId && target.id !== options.targetId) return;
+            if (options.accept && !options.accept(target)) return;
             const projected = object
               .getWorldPosition(new Vector3())
               .project(camera);
@@ -447,19 +797,26 @@ function GestureViewportResolver({
               clientY - snapClientY,
             );
             if (
-              distance <= GESTURE_CONFIG.cursorSnapRadiusPx &&
-              (!nearest || distance < nearest.distance)
+              distance <=
+                GESTURE_CONFIG.cursorSnapRadiusPx +
+                  (options.radiusPadding ?? 0) &&
+              (!nearest ||
+                distance - (target.kind === "rim" ? 2 : 1) * 1_000 <
+                  nearest.distance - nearest.priority * 1_000)
             ) {
               nearest = {
                 target,
                 snapClientX,
                 snapClientY,
                 distance,
+                hitRadius: GESTURE_CONFIG.cursorSnapRadiusPx,
+                magnetRadius: 14,
+                priority: target.kind === "rim" ? 2 : 1,
               };
             }
           });
           if (nearest) return nearest;
-          if (!allowSurface) return null;
+          if (!allowSurface || options.targetId) return null;
           const raycaster = new Raycaster();
           raycaster.setFromCamera(pointer, camera);
           const intersection = raycaster
@@ -470,15 +827,20 @@ function GestureViewportResolver({
             intersection.point.clone(),
           );
           const region = nearestRegion(design, localPoint);
+          const surfaceTarget: ViewportGestureTarget = {
+            kind: "surface",
+            id: `surface-${region.ringIndex}-${region.sectorIndex}`,
+            region,
+          };
+          if (options.accept && !options.accept(surfaceTarget)) return null;
           return {
-            target: {
-              kind: "surface",
-              id: `surface-${region.ringIndex}-${region.sectorIndex}`,
-              region,
-            },
+            target: surfaceTarget,
             snapClientX: clientX,
             snapClientY: clientY,
             distance: 0,
+            hitRadius: 0,
+            magnetRadius: 0,
+            priority: 0,
           };
         },
         () => {
@@ -519,11 +881,6 @@ function ViewToolbar({
       >
         Orbit
       </button>
-      {(["front", "side", "top"] as const).map((preset) => (
-        <button key={preset} onClick={() => onView(preset)} type="button">
-          {preset[0].toUpperCase() + preset.slice(1)}
-        </button>
-      ))}
       <button onClick={() => onView("reset")} type="button">
         Reset View
       </button>
@@ -539,11 +896,240 @@ function ViewToolbar({
   );
 }
 
+function HandShapingUtility({
+  design,
+  meshData,
+  dockMode,
+  panel,
+  tutorialReplayNonce,
+  feedback,
+  interactionActive,
+  runtime,
+  clayResponse,
+  dwellDuration,
+  virtualHandMode,
+  onPanelChange,
+  onTutorialOpenChange,
+  onTutorialReplay,
+  onClayResponseChange,
+  onDwellDurationChange,
+  onVirtualHandModeChange,
+  onTurnOn,
+  onTurnOff,
+  viewportBridge,
+  onView,
+  orbitActive,
+  autoRotate,
+  onOrbitChange,
+  onAutoRotateChange,
+}: {
+  design: VaseDesign;
+  meshData: ReturnType<typeof generateVaseMesh>;
+  dockMode: "rail" | "tray";
+  panel: "tutorial" | "settings" | null;
+  tutorialReplayNonce: number;
+  feedback: BaseClayFeedback;
+  interactionActive: boolean;
+  runtime: HandShapingRuntimeState;
+  clayResponse: ClayResponse;
+  dwellDuration: DwellDuration;
+  virtualHandMode: VirtualHandMode;
+  onPanelChange: (panel: "tutorial" | "settings" | null) => void;
+  onTutorialOpenChange: (open: boolean) => void;
+  onTutorialReplay: () => void;
+  onClayResponseChange: (response: ClayResponse) => void;
+  onDwellDurationChange: (duration: DwellDuration) => void;
+  onVirtualHandModeChange: (mode: VirtualHandMode) => void;
+  onTurnOn: () => void;
+  onTurnOff: () => void;
+  viewportBridge: ViewportInteractionBridge;
+  onView: (preset: ViewPreset) => void;
+  orbitActive: boolean;
+  autoRotate: boolean;
+  onOrbitChange: (active: boolean) => void;
+  onAutoRotateChange: (active: boolean) => void;
+}) {
+  const status = runtime.enabled ? runtime.status.toUpperCase() : "OFF";
+  const tutorialButtonRef = useRef<HTMLButtonElement | null>(null);
+  return (
+    <>
+      <aside
+        aria-label="Hand Shaping utilities"
+        className="base-utility-rail"
+        data-dock-mode={dockMode}
+        data-testid="base-utility-rail"
+      >
+        <div className="base-view-dock" data-dock-slot="view-controls">
+          <ViewToolbar
+            autoRotate={autoRotate}
+            onAutoRotateChange={onAutoRotateChange}
+            onOrbitChange={onOrbitChange}
+            onView={onView}
+            orbitActive={orbitActive}
+          />
+          <ViewCube bridge={viewportBridge} onView={onView} />
+        </div>
+
+        <div className="base-preview-dock" data-dock-slot="previews">
+          <div className="base-utility-heading">
+            <strong>Live shape</strong>
+            <span>Front + Side</span>
+          </div>
+          <BaseMiniPreviews design={design} meshData={meshData} />
+        </div>
+
+        <section
+          className="hand-shaping-status"
+          data-dock-slot="status"
+          data-testid="hand-shaping-status"
+        >
+          <div>
+            <strong>HAND SHAPING · {status}</strong>
+            <span>Shape with your hands</span>
+            <small aria-live="polite">
+              {feedback.phase === "idle"
+                ? "Touch, squeeze, pull, or use both hands."
+                : feedback.instruction}
+            </small>
+          </div>
+          <div className="hand-shaping-actions">
+            <button
+              disabled={interactionActive}
+              onClick={onTutorialReplay}
+              ref={tutorialButtonRef}
+              type="button"
+            >
+              Tutorial
+            </button>
+            <button
+              aria-expanded={panel === "settings"}
+              onClick={() =>
+                onPanelChange(panel === "settings" ? null : "settings")
+              }
+              type="button"
+            >
+              Settings
+            </button>
+            <button
+              onClick={runtime.enabled ? onTurnOff : onTurnOn}
+              type="button"
+            >
+              {runtime.enabled ? "Turn Off" : "Turn On"}
+            </button>
+          </div>
+        </section>
+
+        {panel === "settings" ? (
+          <section
+            className="hand-shaping-settings"
+            data-dock-slot="settings"
+            data-testid="hand-shaping-settings"
+          >
+            <header>
+              <strong>Hand Shaping settings</strong>
+              <button
+                aria-label="Close Hand Shaping settings"
+                onClick={() => onPanelChange(null)}
+                type="button"
+              >
+                ×
+              </button>
+            </header>
+            <label>Clay response</label>
+            <OptionCards
+              columns={3}
+              label="Clay response"
+              onChange={onClayResponseChange}
+              options={[
+                { value: "soft", label: "Soft" },
+                { value: "balanced", label: "Balanced" },
+                { value: "firm", label: "Firm" },
+              ]}
+              testIdPrefix="clay-response"
+              value={clayResponse}
+            />
+            <label>Virtual hand</label>
+            <OptionCards
+              columns={3}
+              label="Virtual hand"
+              onChange={onVirtualHandModeChange}
+              options={[
+                { value: "full", label: "Full Hand" },
+                { value: "fingertips", label: "Fingertips" },
+                { value: "hidden", label: "Hidden" },
+              ]}
+              testIdPrefix="virtual-hand"
+              value={virtualHandMode}
+            />
+            <label>Touch hold time</label>
+            <SegmentedControl
+              label="Touch hold time"
+              onChange={onDwellDurationChange}
+              options={[
+                { value: "fast", label: "Fast" },
+                { value: "normal", label: "Normal" },
+                { value: "deliberate", label: "Deliberate" },
+              ]}
+              testIdPrefix="touch-hold-time"
+              value={dwellDuration}
+            />
+            <p>
+              How long your finger rests before touching the clay.
+              <small>Fast ≈ 0.55s · Normal ≈ 0.8s · Deliberate ≈ 1.1s</small>
+            </p>
+          </section>
+        ) : null}
+
+        <div
+          className="hand-shaping-camera-dock"
+          data-dock-slot="camera"
+          id="hand-shaping-camera-dock"
+        />
+        <div
+          className="hand-shaping-debug-dock"
+          data-dock-slot="debug"
+          id="hand-shaping-debug-dock"
+        />
+      </aside>
+      <BaseClayTutorial
+        active={
+          (runtime.enabled &&
+            runtime.status !== "Camera Error" &&
+            runtime.status !== "Unsupported") ||
+          panel === "tutorial"
+        }
+        feedback={feedback}
+        interactionActive={interactionActive}
+        key={tutorialReplayNonce}
+        onOpenChange={onTutorialOpenChange}
+        open={panel === "tutorial"}
+        returnFocusRef={tutorialButtonRef}
+      />
+    </>
+  );
+}
+
+function LiveHandShapingUtility({
+  feedbackStore,
+  ...props
+}: Omit<ComponentProps<typeof HandShapingUtility>, "feedback"> & {
+  feedbackStore: VirtualHandStore;
+}) {
+  const feedback = useSyncExternalStore(
+    feedbackStore.subscribe,
+    feedbackStore.getSnapshot,
+    feedbackStore.getServerSnapshot,
+  );
+  return <HandShapingUtility {...props} feedback={feedback} />;
+}
+
 export function VaseViewport({
   design,
+  activeStep,
   selectedRing,
   selectedSector,
   shapeTool,
+  transformTool,
   rimMode,
   linkRimProportions,
   selectedRimPointId,
@@ -569,19 +1155,35 @@ export function VaseViewport({
   onSelectRegion,
   createLocalDetailCommand,
   selectedProfilePointId,
+  selectedBasePointId,
   onSelectProfilePoint,
+  onSelectBasePoint,
   profileSide,
   onSelectProfileSide,
   onCommit,
   interactionController,
   viewportBridge,
-  gestureHoveredHandle,
+  gestureProjectedHover,
   gestureOrbitRequest,
+  baseClayFeedbackStore,
+  clayResponse,
+  onClayResponseChange,
+  dwellDuration,
+  onDwellDurationChange,
+  virtualHandMode,
+  onVirtualHandModeChange,
+  handShapingRuntime,
+  onHandShapingTurnOn,
+  onHandShapingTurnOff,
+  baseInteractionActive,
+  baseTutorialRequest,
 }: {
   design: VaseDesign;
+  activeStep: StudioStep;
   selectedRing: number;
   selectedSector: number;
   shapeTool: ShapeTool;
+  transformTool: TransformTool;
   rimMode: RimMode;
   linkRimProportions: boolean;
   selectedRimPointId: string | null;
@@ -610,7 +1212,9 @@ export function VaseViewport({
     radialDelta: number,
   ) => DesignCommand;
   selectedProfilePointId: string | null;
+  selectedBasePointId: string | null;
   onSelectProfilePoint: (pointId: string | null) => void;
+  onSelectBasePoint: (pointId: string | null) => void;
   profileSide: import("@/domain/vase-design").BodyProfileSide;
   onSelectProfileSide: (
     side: import("@/domain/vase-design").BodyProfileSide,
@@ -618,29 +1222,247 @@ export function VaseViewport({
   onCommit: (command: DesignCommand) => void;
   interactionController: InteractionController;
   viewportBridge: ViewportInteractionBridge;
-  gestureHoveredHandle: string | null;
+  gestureProjectedHover: ProjectedHoverState;
   gestureOrbitRequest: GestureOrbitRequest;
+  baseClayFeedbackStore: VirtualHandStore;
+  clayResponse: ClayResponse;
+  onClayResponseChange: (response: ClayResponse) => void;
+  dwellDuration: DwellDuration;
+  onDwellDurationChange: (duration: DwellDuration) => void;
+  virtualHandMode: VirtualHandMode;
+  onVirtualHandModeChange: (mode: VirtualHandMode) => void;
+  handShapingRuntime: HandShapingRuntimeState;
+  onHandShapingTurnOn: () => void;
+  onHandShapingTurnOff: () => void;
+  baseInteractionActive: boolean;
+  baseTutorialRequest: number;
 }) {
   const floor = -design.height * 0.005;
   const [safeLimitVisible, setSafeLimitVisible] = useState(false);
+  const [profileProjection, setProfileProjection] =
+    useState<ProjectedProfileSnapshot | null>(null);
+  const [showProjectedDebug, setShowProjectedDebug] = useState(false);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const orbitCardRef = useRef<HTMLDivElement | null>(null);
+  const [orbitCardPlacement, setOrbitCardPlacement] =
+    useState<OrbitCardPlacement>({ left: 12, top: 12, mode: "right" });
+  const [rimInteractionFeedback, setRimInteractionFeedback] =
+    useState<RimInteractionFeedback>({
+      phase: "idle",
+      handleId: null,
+      source: null,
+    });
+  const [utilityPanel, setUtilityPanel] = useState<
+    "tutorial" | "settings" | null
+  >(null);
+  const [tutorialReplayNonce, setTutorialReplayNonce] = useState(0);
+  const handledTutorialRequestRef = useRef(0);
+  const [baseFitNonce, setBaseFitNonce] = useState(0);
+  const [dockMode, setDockMode] = useState<"rail" | "tray">("rail");
+  const handleRimInteractionFeedback = useCallback(
+    (feedback: RimInteractionFeedback) => setRimInteractionFeedback(feedback),
+    [],
+  );
+  const handleProfileProjection = useCallback(
+    (snapshot: ProjectedProfileSnapshot | null) =>
+      setProfileProjection(snapshot),
+    [],
+  );
   const bodyProfileAvailable =
     Math.abs(cameraView.elevation) < BODY_PROFILE_MAX_CAMERA_ELEVATION;
+  const baseWorkspaceActive =
+    activeStep === "base" && design.mode === "freeform";
+
+  useEffect(() => {
+    if (
+      !baseWorkspaceActive ||
+      baseInteractionActive ||
+      baseTutorialRequest <= handledTutorialRequestRef.current
+    ) {
+      return;
+    }
+    handledTutorialRequestRef.current = baseTutorialRequest;
+    setTutorialReplayNonce((nonce) => nonce + 1);
+    setUtilityPanel("tutorial");
+  }, [baseInteractionActive, baseTutorialRequest, baseWorkspaceActive]);
+  const meshData = useMemo(
+    () =>
+      generateVaseMesh(design, {
+        quality: "preview",
+        ...(baseInteractionActive
+          ? { radialSegments: 48, heightSegments: 36 }
+          : null),
+      }),
+    [baseInteractionActive, design],
+  );
+  useLayoutEffect(() => {
+    gestureLatencyMonitor.markGeometryCompleted(performance.now());
+  }, [meshData]);
+  const continuousRender = autoRotate || reviewMode;
+
+  useEffect(() => {
+    const update = () =>
+      gestureLatencyMonitor.updateRuntime({
+        activeRenderLoops: continuousRender && !document.hidden ? 1 : 0,
+      });
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      document.removeEventListener("visibilitychange", update);
+      gestureLatencyMonitor.updateRuntime({ activeRenderLoops: 0 });
+    };
+  }, [continuousRender]);
+
+  useLayoutEffect(() => {
+    const shell = shellRef.current;
+    if (!shell || !baseWorkspaceActive) return;
+    const update = () => setDockMode(viewportDockMode(shell.clientWidth));
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(shell);
+    return () => observer.disconnect();
+  }, [baseWorkspaceActive]);
+
+  const handleTutorialOpenChange = useCallback((open: boolean) => {
+    setUtilityPanel((current) =>
+      open ? "tutorial" : current === "tutorial" ? null : current,
+    );
+  }, []);
+  const handleUtilityPanelChange = useCallback(
+    (panel: "tutorial" | "settings" | null) => {
+      setUtilityPanel(panel);
+    },
+    [],
+  );
+  const handleViewportView = useCallback(
+    (preset: ViewPreset) => {
+      if (baseWorkspaceActive && preset === "reset") {
+        onView("top");
+        setBaseFitNonce((nonce) => nonce + 1);
+        return;
+      }
+      onView(preset);
+    },
+    [baseWorkspaceActive, onView],
+  );
+  const updateOrbitCardPlacement = useCallback(() => {
+    const viewport = viewportRef.current;
+    const card = orbitCardRef.current;
+    if (!viewport || !card || !orbitModeActive) return;
+    const viewportRect = viewport.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    const vase =
+      profileProjection?.interactionRegion ??
+      viewportBridge.interactionRegion("vase");
+    if (!vase) return;
+    const obstacleElements = [
+      ...viewport.querySelectorAll<HTMLElement>(
+        ".view-cube, .view-toolbar, .viewport-badge, .projected-profile-debug-toggle",
+      ),
+      ...document.querySelectorAll<HTMLElement>(".gesture-preview"),
+    ];
+    const obstacles = obstacleElements
+      .filter((element) => element !== card && element.offsetParent !== null)
+      .map((element) => {
+        const bounds = element.getBoundingClientRect();
+        return {
+          left: bounds.left,
+          top: bounds.top,
+          width: bounds.width,
+          height: bounds.height,
+        };
+      });
+    const next = computeOrbitCardPlacement({
+      viewport: {
+        left: viewportRect.left,
+        top: viewportRect.top,
+        width: viewportRect.width,
+        height: viewportRect.height,
+      },
+      vase,
+      card: {
+        width: Math.max(190, cardRect.width),
+        height: Math.max(112, cardRect.height),
+      },
+      obstacles,
+    });
+    setOrbitCardPlacement((current) =>
+      current.mode === next.mode &&
+      Math.abs(current.left - next.left) < 3 &&
+      Math.abs(current.top - next.top) < 3
+        ? current
+        : next,
+    );
+
+    const controls = Array.from(
+      card.querySelectorAll<HTMLButtonElement>("[data-orbit-action]"),
+    ).map((button) => {
+      const bounds = button.getBoundingClientRect();
+      const action = button.dataset.orbitAction as
+        "edit-this-view" | "front-and-edit";
+      return {
+        target: {
+          kind: "orbit-action" as const,
+          id: `orbit-action-${action}`,
+          action,
+        },
+        clientX: bounds.left + bounds.width / 2,
+        clientY: bounds.top + bounds.height / 2,
+        hitRadius: Math.max(30, Math.hypot(bounds.width, bounds.height) / 2),
+        pointerHitRadius: Math.max(
+          20,
+          Math.hypot(bounds.width, bounds.height) / 2,
+        ),
+        magnetRadius: 14,
+        priority: 4,
+      };
+    });
+    viewportBridge.updateProjectedControls("orbit-card", controls);
+  }, [orbitModeActive, profileProjection, viewportBridge]);
+
+  useLayoutEffect(() => {
+    if (!orbitModeActive) {
+      viewportBridge.clearProjectedControls("orbit-card");
+      return;
+    }
+    const frame = window.requestAnimationFrame(updateOrbitCardPlacement);
+    const observer = new ResizeObserver(updateOrbitCardPlacement);
+    if (viewportRef.current) observer.observe(viewportRef.current);
+    if (orbitCardRef.current) observer.observe(orbitCardRef.current);
+    window.addEventListener("resize", updateOrbitCardPlacement);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.removeEventListener("resize", updateOrbitCardPlacement);
+      viewportBridge.clearProjectedControls("orbit-card");
+    };
+  }, [
+    orbitCardPlacement,
+    orbitModeActive,
+    updateOrbitCardPlacement,
+    viewportBridge,
+  ]);
   const instruction = reviewMode
     ? "360° preview · drag to inspect"
     : orbitModeActive
       ? "Orbit active · modeling paused"
-      : shapeTool === "point"
-        ? "Hover a region · drag outward or inward"
-        : shapeTool === "rim"
-          ? `Rim Sculpt · ${rimMode[0].toUpperCase() + rimMode.slice(1)}`
-          : shapeTool === "profile"
-            ? "Pull the outline · click between points to add"
-            : "Scroll or pinch to zoom";
+      : activeStep === "base" && design.crossSection === "custom"
+        ? "Top View · drag contour points · + adds a point"
+        : activeStep === "transform"
+          ? `${transformTool[0].toUpperCase() + transformTool.slice(1)} · drag the visible handle`
+          : shapeTool === "point"
+            ? "Hover a region · drag outward or inward"
+            : shapeTool === "rim"
+              ? `Rim Sculpt · ${rimMode[0].toUpperCase() + rimMode.slice(1)}`
+              : shapeTool === "profile"
+                ? "Pull the outline · click between points to add"
+                : "Scroll or pinch to zoom";
 
   return (
     <div
       aria-label={`${instruction}. Use the labeled view controls and Advanced rim inputs for keyboard-accessible adjustments.`}
-      className={`viewport-shell tool-${shapeTool} ${orbitActive ? "orbit-active" : ""}`}
+      className={`viewport-shell tool-${shapeTool} ${orbitActive ? "orbit-active" : ""} ${baseWorkspaceActive ? "base-workspace-active" : ""}`}
       data-camera-azimuth={cameraView.azimuth.toFixed(4)}
       data-camera-elevation={cameraView.elevation.toFixed(4)}
       data-camera-zoom={cameraView.zoom.toFixed(2)}
@@ -649,186 +1471,343 @@ export function VaseViewport({
       }
       data-orbit-controls-enabled={orbitActive ? "true" : "false"}
       data-profile-azimuth={profileAzimuth.toFixed(4)}
+      data-dock-mode={baseWorkspaceActive ? dockMode : undefined}
       data-testid="vase-viewport"
+      ref={shellRef}
       role="region"
       tabIndex={0}
     >
-      <Canvas
-        camera={{
-          position: [0, 0.35, 5.2],
-          zoom: 174,
-          near: 0.1,
-          far: 100,
-        }}
-        dpr={[1, 1.75]}
-        frameloop={autoRotate || reviewMode ? "always" : "demand"}
-        gl={{
-          antialias: true,
-          outputColorSpace: SRGBColorSpace,
-          preserveDrawingBuffer: true,
-        }}
-        shadows="basic"
-        orthographic
+      <div
+        className="viewport-edit-surface"
+        data-testid="viewport-edit-surface"
+        ref={viewportRef}
       >
-        <color attach="background" args={["#e7ecec"]} />
-        <fog attach="fog" args={["#e7ecec", 7, 13]} />
-        <hemisphereLight
-          color="#ffffff"
-          groundColor="#6f7a7d"
-          intensity={1.85}
-        />
-        <directionalLight
-          castShadow
-          color="#f7fbff"
-          intensity={3.5}
-          position={[-3, 5, 4]}
-          shadow-bias={-0.0001}
-          shadow-mapSize-height={1024}
-          shadow-mapSize-width={1024}
-        />
-        <directionalLight
-          color="#a9d7ed"
-          intensity={1.65}
-          position={[4, 1, -3]}
-        />
-        <pointLight color="#d8cfff" intensity={0.75} position={[0, 3, 4]} />
-        <VaseModel
-          design={design}
-          createLocalDetailCommand={createLocalDetailCommand}
-          interactionController={interactionController}
-          localEditing={localEditing}
-          orbitActive={orbitActive}
-          onLocalDetailLimit={() => {
-            setSafeLimitVisible(true);
-            window.setTimeout(() => setSafeLimitVisible(false), 1400);
+        <Canvas
+          data-testid="main-vase-canvas"
+          camera={{
+            position: [0, 0.35, 5.2],
+            zoom: 174,
+            near: 0.1,
+            far: 100,
           }}
-          onSelectRegion={onSelectRegion}
-          onSelectRing={onSelectRing}
-          selectedRing={selectedRing}
-          selectedSector={selectedSector}
-          shapeTool={shapeTool}
-        />
-        <RimSculptHandles
-          active={geometryEditingActive && shapeTool === "rim"}
-          design={design}
-          gestureHoveredHandle={gestureHoveredHandle}
-          interactionController={interactionController}
-          linked={linkRimProportions}
-          mode={rimMode}
-          selectedPointId={selectedRimPointId}
-          onSelectPoint={onSelectRimPoint}
-          onCommit={onCommit}
-        />
-        <GestureViewportResolver
-          allowSurface={localEditing}
-          bridge={viewportBridge}
-          design={design}
-        />
-        <ContactShadows
-          blur={2.8}
-          far={5}
-          opacity={0.24}
-          position={[0, floor + 0.002, 0]}
-          resolution={512}
-          scale={7}
-        />
-        <Grid
-          cellColor="#b7c1c2"
-          cellSize={0.25}
-          cellThickness={0.4}
-          fadeDistance={6}
-          fadeStrength={1.5}
-          infiniteGrid
-          position={[0, floor, 0]}
-          sectionColor="#9da9ab"
-          sectionSize={1}
-          sectionThickness={0.6}
-        />
-        <CameraRig
-          autoRotate={autoRotate || reviewMode}
-          gestureOrbitRequest={gestureOrbitRequest}
-          onCameraViewChange={onCameraViewChange}
-          orbitActive={orbitActive || reviewMode}
-          viewRequest={viewRequest}
-        />
-      </Canvas>
-      {geometryEditingActive &&
-      shapeTool === "profile" &&
-      bodyProfileAvailable ? (
-        <BodyProfileOverlay
-          cameraAzimuth={profileAzimuth}
-          design={design}
-          onCommit={onCommit}
-          interactionController={interactionController}
-          onSelectPoint={onSelectProfilePoint}
-          onSelectSide={onSelectProfileSide}
-          profileSide={profileSide}
-          selectedPointId={selectedProfilePointId}
-        />
-      ) : null}
-      <ViewToolbar
-        autoRotate={autoRotate}
-        onAutoRotateChange={onAutoRotateChange}
-        onOrbitChange={onOrbitChange}
-        onView={onView}
-        orbitActive={orbitButtonActive}
-      />
-      {canResumeEditing && orbitModeActive ? (
-        <div
-          className="orbit-edit-overlay"
-          data-testid="orbit-edit-overlay"
-          role="status"
+          dpr={baseInteractionActive ? 1 : [1, 1.75]}
+          frameloop={continuousRender ? "always" : "demand"}
+          gl={{
+            antialias: true,
+            outputColorSpace: SRGBColorSpace,
+            preserveDrawingBuffer: true,
+          }}
+          shadows={baseInteractionActive ? false : "basic"}
+          orthographic
         >
-          <strong>ORBIT MODE</strong>
-          <span>Choose the angle you want to shape.</span>
-          <div>
-            <button
-              data-testid="edit-this-view"
-              onClick={onEditThisView}
-              type="button"
-            >
-              Edit This View
-            </button>
-            <button onClick={onFrontAndEdit} type="button">
-              Front &amp; Edit
+          <color attach="background" args={["#e7ecec"]} />
+          <fog attach="fog" args={["#e7ecec", 7, 13]} />
+          <hemisphereLight
+            color="#ffffff"
+            groundColor="#6f7a7d"
+            intensity={1.85}
+          />
+          <directionalLight
+            castShadow
+            color="#f7fbff"
+            intensity={3.5}
+            position={[-3, 5, 4]}
+            shadow-bias={-0.0001}
+            shadow-mapSize-height={1024}
+            shadow-mapSize-width={1024}
+          />
+          <directionalLight
+            color="#a9d7ed"
+            intensity={1.65}
+            position={[4, 1, -3]}
+          />
+          <pointLight color="#d8cfff" intensity={0.75} position={[0, 3, 4]} />
+          <VaseModel
+            design={design}
+            createLocalDetailCommand={createLocalDetailCommand}
+            interactionController={interactionController}
+            meshData={meshData}
+            localEditing={localEditing}
+            orbitActive={orbitActive}
+            onLocalDetailLimit={() => {
+              setSafeLimitVisible(true);
+              window.setTimeout(() => setSafeLimitVisible(false), 1400);
+            }}
+            onSelectRegion={onSelectRegion}
+            onSelectRing={onSelectRing}
+            selectedRing={selectedRing}
+            selectedSector={selectedSector}
+            shapeTool={shapeTool}
+          />
+          <RimSculptHandles
+            active={geometryEditingActive && shapeTool === "rim"}
+            design={design}
+            gestureFeedback={gestureProjectedHover}
+            interactionController={interactionController}
+            linked={linkRimProportions}
+            mode={rimMode}
+            selectedPointId={selectedRimPointId}
+            onSelectPoint={onSelectRimPoint}
+            onCommit={onCommit}
+            onInteractionFeedback={handleRimInteractionFeedback}
+          />
+          <GestureViewportResolver
+            allowSurface={localEditing}
+            bridge={viewportBridge}
+            design={design}
+          />
+          <ProjectedProfileProjector
+            active={
+              (geometryEditingActive && shapeTool === "profile") ||
+              (activeStep === "transform" && transformTool === "lean")
+            }
+            cameraAzimuth={profileAzimuth}
+            design={design}
+            onProjection={handleProfileProjection}
+            viewportBridge={viewportBridge}
+          />
+          {!baseInteractionActive ? (
+            <ContactShadows
+              blur={2.8}
+              far={5}
+              opacity={0.24}
+              position={[0, floor + 0.002, 0]}
+              resolution={512}
+              scale={7}
+            />
+          ) : null}
+          <Grid
+            cellColor="#b7c1c2"
+            cellSize={0.25}
+            cellThickness={0.4}
+            fadeDistance={6}
+            fadeStrength={1.5}
+            infiniteGrid
+            position={[0, floor, 0]}
+            sectionColor="#9da9ab"
+            sectionSize={1}
+            sectionThickness={0.6}
+          />
+          <CameraRig
+            autoRotate={autoRotate || reviewMode}
+            gestureOrbitRequest={gestureOrbitRequest}
+            onCameraViewChange={onCameraViewChange}
+            orbitActive={orbitActive || reviewMode}
+            viewRequest={viewRequest}
+          />
+          <BaseCameraFit
+            active={baseWorkspaceActive}
+            design={design}
+            fitNonce={baseFitNonce}
+            interactionActive={baseInteractionActive || orbitModeActive}
+            onCameraViewChange={onCameraViewChange}
+          />
+          <MainRenderProbe />
+        </Canvas>
+        <LiveBaseContourOverlay
+          active={
+            activeStep === "base" &&
+            design.mode === "freeform" &&
+            !orbitModeActive
+          }
+          cameraZoom={cameraView.zoom}
+          design={design}
+          interactionController={interactionController}
+          onSelectPoint={onSelectBasePoint}
+          selectedPointId={selectedBasePointId}
+          viewportBridge={viewportBridge}
+          gestureHover={gestureProjectedHover}
+          feedbackStore={baseClayFeedbackStore}
+        />
+        <TransformOverlay
+          active={activeStep === "transform" && !orbitModeActive}
+          cameraAzimuth={cameraView.azimuth}
+          cameraZoom={cameraView.zoom}
+          design={design}
+          interactionController={interactionController}
+          tool={transformTool}
+          viewportBridge={viewportBridge}
+        />
+        {geometryEditingActive &&
+        shapeTool === "profile" &&
+        bodyProfileAvailable ? (
+          <BodyProfileOverlay
+            cameraAzimuth={profileAzimuth}
+            design={design}
+            onCommit={onCommit}
+            interactionController={interactionController}
+            onSelectPoint={onSelectProfilePoint}
+            onSelectSide={onSelectProfileSide}
+            profileSide={profileSide}
+            selectedPointId={selectedProfilePointId}
+          />
+        ) : null}
+        {geometryEditingActive &&
+        shapeTool === "profile" &&
+        bodyProfileAvailable ? (
+          <ProjectedProfileOverlay
+            design={design}
+            gestureHover={gestureProjectedHover}
+            interactionController={interactionController}
+            onSelectPoint={onSelectProfilePoint}
+            onSelectSide={onSelectProfileSide}
+            selectedPointId={selectedProfilePointId}
+            showDebugTargets={showProjectedDebug}
+            snapshot={profileProjection}
+            viewportBridge={viewportBridge}
+          />
+        ) : null}
+        {process.env.NODE_ENV !== "production" &&
+        geometryEditingActive &&
+        shapeTool === "profile" ? (
+          <button
+            className="projected-profile-debug-toggle"
+            onClick={() => setShowProjectedDebug((current) => !current)}
+            type="button"
+          >
+            {showProjectedDebug ? "Hide hit targets" : "Show hit targets"}
+          </button>
+        ) : null}
+        {!baseWorkspaceActive ? (
+          <>
+            <ViewToolbar
+              autoRotate={autoRotate}
+              onAutoRotateChange={onAutoRotateChange}
+              onOrbitChange={onOrbitChange}
+              onView={onView}
+              orbitActive={orbitButtonActive}
+            />
+            <ViewCube bridge={viewportBridge} onView={onView} />
+          </>
+        ) : null}
+        {canResumeEditing && orbitModeActive ? (
+          <div
+            className={`orbit-edit-overlay placement-${orbitCardPlacement.mode}`}
+            data-placement={orbitCardPlacement.mode}
+            data-testid="orbit-edit-overlay"
+            ref={orbitCardRef}
+            role="status"
+            style={{
+              left: orbitCardPlacement.left,
+              top: orbitCardPlacement.top,
+            }}
+          >
+            <strong>ORBIT MODE</strong>
+            <span>Choose the angle you want to shape.</span>
+            <div>
+              <button
+                data-orbit-action="edit-this-view"
+                data-testid="edit-this-view"
+                onClick={onEditThisView}
+                type="button"
+              >
+                Edit This View
+              </button>
+              <button
+                data-orbit-action="front-and-edit"
+                onClick={onFrontAndEdit}
+                type="button"
+              >
+                Front &amp; Edit
+              </button>
+            </div>
+            <small>Esc also returns to editing.</small>
+          </div>
+        ) : null}
+        {geometryEditingActive &&
+        shapeTool === "rim" &&
+        rimMode === "sculpt" &&
+        rimInteractionFeedback.phase !== "idle" ? (
+          <div
+            className={`rim-interaction-feedback phase-${rimInteractionFeedback.phase}`}
+            data-testid="rim-interaction-feedback"
+            role="status"
+          >
+            <strong>
+              {rimInteractionFeedback.phase === "near"
+                ? "RIM POINT NEAR"
+                : rimInteractionFeedback.phase === "acquired"
+                  ? "PINCH TO SCULPT"
+                  : rimInteractionFeedback.phase === "selected"
+                    ? "SELECTED · MOVE TO SCULPT"
+                    : rimInteractionFeedback.phase === "dragging"
+                      ? "SCULPTING · RELEASE TO APPLY"
+                      : "APPLIED"}
+            </strong>
+            <span>
+              {Math.abs(cameraView.elevation) > Math.PI * 0.38
+                ? "Top View · move around the rim in the screen plane"
+                : "Follow the tangent guide; the selected point stays locked"}
+            </span>
+          </div>
+        ) : null}
+        {geometryEditingActive &&
+        shapeTool === "profile" &&
+        !bodyProfileAvailable ? (
+          <div
+            className="body-profile-unavailable"
+            data-testid="body-profile-unavailable"
+            role="status"
+          >
+            <strong>Body Profile unavailable</strong>
+            <span>
+              Body Profile is unavailable from Top or Bottom View. Orbit to a
+              side angle to edit the silhouette.
+            </span>
+            <button onClick={() => onView("side")} type="button">
+              Return to Side View
             </button>
           </div>
-          <small>Esc also returns to editing.</small>
+        ) : null}
+        <div className="viewport-badge top-left">
+          <span className="h-1.5 w-1.5 rounded-full bg-[#6c9bad]" /> Live
+          printable geometry
         </div>
-      ) : null}
-      {geometryEditingActive &&
-      shapeTool === "profile" &&
-      !bodyProfileAvailable ? (
-        <div
-          className="body-profile-unavailable"
-          data-testid="body-profile-unavailable"
-          role="status"
-        >
-          <strong>Body Profile unavailable</strong>
-          <span>
-            Body Profile is unavailable from Top or Bottom View. Orbit to a side
-            angle to edit the silhouette.
-          </span>
-          <button onClick={() => onView("side")} type="button">
-            Return to Side View
-          </button>
+        <div className="viewport-badge bottom-center">{instruction}</div>
+        {safeLimitVisible ? (
+          <div className="viewport-safe-limit" role="status">
+            Safe deformation limit reached
+          </div>
+        ) : null}
+        <div className="viewport-scale" aria-hidden="true">
+          <span>{design.height / 10} cm</span>
+          <div />
+          <span>0</span>
         </div>
-      ) : null}
-      <div className="viewport-badge top-left">
-        <span className="h-1.5 w-1.5 rounded-full bg-[#6c9bad]" /> Live
-        printable geometry
       </div>
-      <div className="viewport-badge bottom-center">{instruction}</div>
-      {safeLimitVisible ? (
-        <div className="viewport-safe-limit" role="status">
-          Safe deformation limit reached
-        </div>
+      {baseWorkspaceActive ? (
+        <LiveHandShapingUtility
+          autoRotate={autoRotate}
+          clayResponse={clayResponse}
+          design={design}
+          meshData={meshData}
+          dockMode={dockMode}
+          dwellDuration={dwellDuration}
+          feedbackStore={baseClayFeedbackStore}
+          interactionActive={baseInteractionActive}
+          onAutoRotateChange={onAutoRotateChange}
+          onClayResponseChange={onClayResponseChange}
+          onDwellDurationChange={onDwellDurationChange}
+          onOrbitChange={onOrbitChange}
+          onPanelChange={handleUtilityPanelChange}
+          onTutorialOpenChange={handleTutorialOpenChange}
+          onTutorialReplay={() => {
+            if (baseInteractionActive) return;
+            setTutorialReplayNonce((nonce) => nonce + 1);
+            setUtilityPanel("tutorial");
+          }}
+          onTurnOff={onHandShapingTurnOff}
+          onTurnOn={onHandShapingTurnOn}
+          onView={handleViewportView}
+          onVirtualHandModeChange={onVirtualHandModeChange}
+          orbitActive={orbitButtonActive}
+          panel={utilityPanel}
+          runtime={handShapingRuntime}
+          tutorialReplayNonce={tutorialReplayNonce}
+          viewportBridge={viewportBridge}
+          virtualHandMode={virtualHandMode}
+        />
       ) : null}
-      <div className="viewport-scale" aria-hidden="true">
-        <span>{design.height / 10} cm</span>
-        <div />
-        <span>0</span>
-      </div>
     </div>
   );
 }

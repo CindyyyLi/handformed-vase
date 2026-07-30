@@ -22,7 +22,9 @@ function freeform() {
   });
 }
 
-function preset(crossSection: "round" | "oval" | "square" | "custom") {
+function preset(
+  crossSection: "round" | "oval" | "square" | "triangle" | "custom",
+) {
   return applyDesignCommand(freeform(), {
     type: "SET_CROSS_SECTION_PRESET",
     crossSection,
@@ -30,7 +32,7 @@ function preset(crossSection: "round" | "oval" | "square" | "custom") {
 }
 
 describe("continuous parametric mesh generation", () => {
-  it.each(["round", "oval", "square", "custom"] as const)(
+  it.each(["round", "oval", "square", "triangle", "custom"] as const)(
     "generates a finite closed %s vase",
     (crossSection) => {
       const mesh = generateVaseMesh(preset(crossSection), {
@@ -97,7 +99,12 @@ describe("continuous parametric mesh generation", () => {
   });
 
   it("keeps Freeform Round, Oval, and Square as uniform extrusions", () => {
-    for (const crossSection of ["round", "oval", "square"] as const) {
+    for (const crossSection of [
+      "round",
+      "oval",
+      "square",
+      "triangle",
+    ] as const) {
       const design = preset(crossSection);
       const bottom = getCrossSectionPoints(design, 0.15, 64);
       const top = getCrossSectionPoints(design, 0.75, 64);
@@ -107,23 +114,24 @@ describe("continuous parametric mesh generation", () => {
     }
   });
 
-  it("uses distinct Round, Oval, Square, and custom profiles", () => {
-    const sections = (["round", "oval", "square", "custom"] as const).map(
-      (crossSection) => {
-        let design = preset(crossSection);
-        if (crossSection === "custom") {
-          design = applyDesignCommand(design, {
-            type: "MOVE_CROSS_SECTION_POINT",
-            pointId: "cross-1",
-            radiusScale: 1.3,
-          });
-        }
-        return getCrossSectionPoints(design, 0.5, 32);
-      },
-    );
+  it("uses distinct Round, Oval, Square, Triangle, and custom profiles", () => {
+    const sections = (
+      ["round", "oval", "square", "triangle", "custom"] as const
+    ).map((crossSection) => {
+      let design = preset(crossSection);
+      if (crossSection === "custom") {
+        design = applyDesignCommand(design, {
+          type: "MOVE_CROSS_SECTION_POINT",
+          pointId: "cross-1",
+          radiusScale: 1.3,
+        });
+      }
+      return getCrossSectionPoints(design, 0.5, 32);
+    });
     expect(sections[0]).not.toEqual(sections[1]);
     expect(sections[0]).not.toEqual(sections[2]);
     expect(sections[0]).not.toEqual(sections[3]);
+    expect(sections[0]).not.toEqual(sections[4]);
   });
 
   it("changes Square geometry when Corner Radius changes", () => {
@@ -293,7 +301,7 @@ describe("continuous parametric mesh generation", () => {
     );
   });
 
-  it.each(["round", "oval", "square", "custom"] as const)(
+  it.each(["round", "oval", "square", "triangle", "custom"] as const)(
     "applies independent side profiles smoothly to %s sections before transforms",
     (crossSection) => {
       let design = preset(crossSection);

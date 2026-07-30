@@ -4,22 +4,60 @@ import { meshToAsciiStl } from "@/export/stl";
 import { generateVaseMesh } from "@/geometry/vase-mesh";
 import { createEditorInputAdapter } from "@/input/editor-input";
 import { createInteractionController } from "@/input/interaction-controller";
-import { ViewportInteractionBridge } from "@/input/viewport-bridge";
+import { PreviewFrameCoalescer } from "@/input/preview-coalescer";
+import { PreviewDesignStore } from "@/input/preview-design-store";
+import { gestureLatencyMonitor } from "@/gesture/latency-monitor";
+import { VirtualHandStore } from "@/gesture/virtual-hand-store";
+import {
+  ViewportInteractionBridge,
+  type ProjectedHoverState,
+} from "@/input/viewport-bridge";
+import {
+  loadHandShapingPreferences,
+  loadStudioInputChoice,
+  saveHandShapingPreferences,
+  saveStudioInputChoice,
+} from "@/gesture/preferences";
+import {
+  type BaseClayFeedback,
+  type ClayResponse,
+  type DwellDuration,
+  type HandShapingRuntimeState,
+  type VirtualHandMode,
+} from "@/gesture/base-clay-types";
 import { useEditorStore } from "@/store/editor-store";
 import {
   applyDesignCommand,
   type DesignCommand,
   type EditorCommand,
 } from "@/editor/commands";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentProps,
+} from "react";
 import type { BodyProfileSide } from "@/domain/vase-design";
 import { BodyProfileEditor } from "./BodyProfileEditor";
 import { PrintPanel } from "./PrintPanel";
 import { RingEditor, type DetailResponse, type DetailSize } from "./RingEditor";
 import { RangeControl } from "./ControlPrimitives";
-import { StepPanel, type RimMode, type ShapeTool } from "./StepPanel";
+import {
+  StepPanel,
+  type RimMode,
+  type ShapeTool,
+  type TransformTool,
+} from "./StepPanel";
 import { STUDIO_STEPS, StudioHeader, type StudioStep } from "./StudioHeader";
 import { GestureMode } from "./GestureMode";
+import {
+  GestureTutorial,
+  type GestureTutorialReplayRequest,
+} from "./GestureTutorial";
+import { StudioWelcome } from "./StudioWelcome";
 import {
   VaseViewport,
   BODY_PROFILE_MAX_CAMERA_ELEVATION,
@@ -32,7 +70,7 @@ import {
 const stepCopy: Record<Exclude<StudioStep, "shape">, [string, string]> = {
   base: [
     "Set a dependable starting form",
-    "Wheel stays round and direct. Freeform adds Round, Oval, and printable Square starting sections.",
+    "Wheel stays round and direct. Freeform adds adjustable Round, Rectangle, Triangle, and Freeform sections.",
   ],
   transform: [
     "Transform without losing editability",
@@ -53,6 +91,31 @@ const stepCopy: Record<Exclude<StudioStep, "shape">, [string, string]> = {
 };
 
 type OrbitSource = "button" | "space" | "auto";
+
+function LiveVaseViewport({
+  previewStore,
+  feedbackStore,
+  ...props
+}: Omit<
+  ComponentProps<typeof VaseViewport>,
+  "design" | "baseClayFeedbackStore"
+> & {
+  previewStore: PreviewDesignStore;
+  feedbackStore: VirtualHandStore;
+}) {
+  const liveDesign = useSyncExternalStore(
+    previewStore.subscribe,
+    previewStore.getSnapshot,
+    previewStore.getServerSnapshot,
+  );
+  return (
+    <VaseViewport
+      {...props}
+      baseClayFeedbackStore={feedbackStore}
+      design={liveDesign}
+    />
+  );
+}
 
 export function StudioEditor() {
   const {
@@ -82,6 +145,7 @@ export function StudioEditor() {
   const [activeStep, setActiveStep] = useState<StudioStep>("base");
   const [shapeTool, setShapeTool] = useState<ShapeTool>("profile");
   const [rimMode, setRimMode] = useState<RimMode>("move");
+  const [transformTool, setTransformTool] = useState<TransformTool>("twist");
   const [linkRimProportions, setLinkRimProportions] = useState(true);
   const [profileSide, setProfileSide] = useState<BodyProfileSide>("shared");
   const [orbitSource, setOrbitSource] = useState<OrbitSource | null>(null);
@@ -106,13 +170,50 @@ export function StudioEditor() {
   const [selectedProfilePointId, setSelectedProfilePointId] = useState<
     string | null
   >("profile-middle");
+  const [selectedBasePointId, setSelectedBasePointId] = useState<string | null>(
+    "cross-0",
+  );
   const [selectedRimPointId, setSelectedRimPointId] = useState<string | null>(
     null,
   );
-  const [gestureHoveredHandle, setGestureHoveredHandle] = useState<
-    string | null
-  >(null);
+  const [gestureProjectedHover, setGestureProjectedHover] =
+    useState<ProjectedHoverState>({
+      id: null,
+      armed: false,
+      progress: 0,
+      state: "none",
+      clientX: null,
+      clientY: null,
+      distance: null,
+      hitRadius: null,
+      magnetRadius: null,
+      priority: null,
+      targetKind: null,
+    });
   const [gestureOrbitActive, setGestureOrbitActive] = useState(false);
+  const baseGestureMethod = "clay" as const;
+  const [clayResponse, setClayResponse] = useState<ClayResponse>("balanced");
+  const [dwellDuration, setDwellDuration] = useState<DwellDuration>("normal");
+  const [virtualHandMode, setVirtualHandMode] =
+    useState<VirtualHandMode>("full");
+  const [handShapingPreferencesReady, setHandShapingPreferencesReady] =
+    useState(false);
+  const [handShapingRuntime, setHandShapingRuntime] =
+    useState<HandShapingRuntimeState>({
+      enabled: false,
+      status: "Off",
+      cameraActive: false,
+    });
+  const [handShapingTurnOffRequest, setHandShapingTurnOffRequest] = useState(0);
+  const [baseInteractionActive, setBaseInteractionActive] = useState(false);
+  const [viewportPreviewStore] = useState(() => new PreviewDesignStore(design));
+  const [baseFeedbackStore] = useState(() => new VirtualHandStore());
+  const [showWelcome, setShowWelcome] = useState(false);
+  const [showGestureTutorial, setShowGestureTutorial] = useState(false);
+  const [gestureTutorialReplay, setGestureTutorialReplay] =
+    useState<GestureTutorialReplayRequest>({ id: "base", nonce: 0 });
+  const [baseTutorialRequest, setBaseTutorialRequest] = useState(0);
+  const [gestureStartRequest, setGestureStartRequest] = useState(0);
   const [gestureOrbitRequest, setGestureOrbitRequest] =
     useState<GestureOrbitRequest>({
       deltaAzimuth: 0,
@@ -123,6 +224,37 @@ export function StudioEditor() {
   useEffect(() => {
     loadLocally();
   }, [loadLocally]);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      const preferences = loadHandShapingPreferences();
+      setClayResponse(preferences.clayResponse);
+      setDwellDuration(preferences.touchHoldTime);
+      setVirtualHandMode(preferences.virtualHandMode);
+      setHandShapingPreferencesReady(true);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, []);
+
+  useEffect(() => {
+    if (!handShapingPreferencesReady) return;
+    saveHandShapingPreferences({
+      clayResponse,
+      touchHoldTime: dwellDuration,
+      virtualHandMode,
+    });
+  }, [
+    clayResponse,
+    dwellDuration,
+    handShapingPreferencesReady,
+    virtualHandMode,
+  ]);
+
+  useEffect(() => {
+    if (!isInitialized || loadStudioInputChoice() !== null) return;
+    const timer = window.setTimeout(() => setShowWelcome(true), 0);
+    return () => window.clearTimeout(timer);
+  }, [isInitialized]);
 
   const activeProfile =
     design.profileSymmetry === "independent"
@@ -148,26 +280,75 @@ export function StudioEditor() {
     [design, previewCommand],
   );
 
+  const publishBaseFeedback = useCallback(
+    (feedback: BaseClayFeedback) => baseFeedbackStore.publish(feedback),
+    [baseFeedbackStore],
+  );
+
+  const emitCoalescedPreview = useCallback(
+    (command: DesignCommand | null) => {
+      if (command) {
+        gestureLatencyMonitor.markPreviewIssued(globalThis.performance.now());
+        viewportPreviewStore.publishCommand(command);
+      } else {
+        viewportPreviewStore.reset();
+      }
+    },
+    [viewportPreviewStore],
+  );
+  const previewCoalescer = useMemo(
+    () => new PreviewFrameCoalescer<DesignCommand>(emitCoalescedPreview),
+    [emitCoalescedPreview],
+  );
+  useEffect(() => () => previewCoalescer.dispose(), [previewCoalescer]);
+
   const interactionController = useMemo(
     () =>
       createInteractionController({
-        preview: setPreviewCommand,
+        preview: (command) => {
+          if (command) {
+            previewCoalescer.schedule(command);
+          } else {
+            previewCoalescer.clear();
+          }
+        },
         commit: (command) => {
-          setPreviewCommand(null);
+          previewCoalescer.clear();
           adapter.emit(command);
         },
+        ownerChanged: (session) =>
+          setBaseInteractionActive(session?.kind === "design"),
       }),
-    [adapter],
+    [adapter, previewCoalescer],
   );
   const viewportBridge = useMemo(() => new ViewportInteractionBridge(), []);
+
+  useEffect(() => {
+    if (!interactionController.getSession()) {
+      viewportPreviewStore.setCommittedDesign(design);
+    }
+  }, [design, interactionController, viewportPreviewStore]);
+
+  useEffect(() => {
+    if (previewCommand) viewportPreviewStore.publish(previewDesign);
+    else if (!interactionController.getSession()) {
+      viewportPreviewStore.setCommittedDesign(design);
+    }
+  }, [
+    design,
+    interactionController,
+    previewCommand,
+    previewDesign,
+    viewportPreviewStore,
+  ]);
 
   const commitCommand = useCallback(
     (command: EditorCommand) => {
       interactionController.cancelInteraction();
-      setPreviewCommand(null);
+      previewCoalescer.clear();
       adapter.emit(command);
     },
-    [adapter, interactionController],
+    [adapter, interactionController, previewCoalescer],
   );
 
   const createLocalDetailCommand = useCallback(
@@ -247,20 +428,46 @@ export function StudioEditor() {
     selectSector(region.sectorIndex);
   };
 
-  const requestView = (preset: ViewPreset) => {
+  const requestView = useCallback((preset: ViewPreset) => {
     setViewRequest((current) => ({
       preset,
       nonce: current.nonce + 1,
     }));
     const azimuths: Partial<Record<ViewPreset, number>> = {
       front: Math.PI / 2,
+      back: -Math.PI / 2,
+      left: Math.PI,
+      right: 0,
       side: 0,
       reset: Math.atan2(4.5, 3.5),
     };
     if (azimuths[preset] !== undefined) {
       setProfileAzimuth(azimuths[preset]);
     }
-  };
+  }, []);
+
+  const previousStepRef = useRef<StudioStep | null>(null);
+  useEffect(() => {
+    if (!isInitialized || previousStepRef.current === activeStep) return;
+    const previous = previousStepRef.current;
+    previousStepRef.current = activeStep;
+    const preset =
+      activeStep === "base" ? "top" : previous === "base" ? "front" : null;
+    if (!preset) return;
+    const timer = window.setTimeout(() => requestView(preset), 0);
+    return () => window.clearTimeout(timer);
+  }, [activeStep, isInitialized, requestView]);
+
+  const previousFreeformBaseRef = useRef(false);
+  useEffect(() => {
+    const isFreeformBase = activeStep === "base" && design.mode === "freeform";
+    if (isFreeformBase && !previousFreeformBaseRef.current) {
+      const timer = window.setTimeout(() => requestView("top"), 0);
+      previousFreeformBaseRef.current = true;
+      return () => window.clearTimeout(timer);
+    }
+    previousFreeformBaseRef.current = isFreeformBase;
+  }, [activeStep, design.mode, requestView]);
 
   const enterOrbit = useCallback(
     (source: OrbitSource) => {
@@ -348,6 +555,7 @@ export function StudioEditor() {
         onRedo={() => adapter.emit({ type: "REDO" })}
         onReset={handleReset}
         onSave={handleSave}
+        onOpenTutorial={() => setShowGestureTutorial(true)}
         onStepChange={(step) => {
           interactionController.cancelInteraction();
           setActiveStep(step);
@@ -357,11 +565,13 @@ export function StudioEditor() {
         gestureControl={
           <GestureMode
             activeStep={activeStep}
+            baseGestureMethod={baseGestureMethod}
+            clayResponse={clayResponse}
             createLocalDetailCommand={createLocalDetailCommand}
             design={design}
             interactionController={interactionController}
             linkRimProportions={effectiveLinkRimProportions}
-            onGestureHover={setGestureHoveredHandle}
+            onGestureHover={setGestureProjectedHover}
             onGestureOrbit={(deltaAzimuth, deltaElevation) =>
               setGestureOrbitRequest((current) => ({
                 deltaAzimuth,
@@ -370,16 +580,39 @@ export function StudioEditor() {
               }))
             }
             onGestureOrbitActive={setGestureOrbitActive}
+            onBaseClayFeedback={publishBaseFeedback}
+            onEditThisView={resumeEditing}
+            onFrontAndEdit={frontAndEdit}
+            onOpenTutorial={() => {
+              if (
+                activeStep === "base" &&
+                design.mode === "freeform" &&
+                !baseInteractionActive
+              ) {
+                setBaseTutorialRequest((nonce) => nonce + 1);
+              } else {
+                setShowGestureTutorial(true);
+              }
+            }}
             onSelectProfilePoint={setSelectedProfilePointId}
             onSelectProfileSide={setProfileSide}
             onSelectRegion={handleSelectRegion}
             onSelectRimPoint={setSelectedRimPointId}
+            onSelectBasePoint={setSelectedBasePointId}
+            onView={requestView}
             orbitModeActive={orbitModeActive}
             profileAzimuth={profileAzimuth}
-            profileSide={profileSide}
             rimMode={effectiveRimMode}
             shapeTool={effectiveShapeTool}
+            startRequestNonce={gestureStartRequest}
+            turnOffRequestNonce={handShapingTurnOffRequest}
+            onHandShapingRuntimeChange={setHandShapingRuntime}
+            tutorialReplayRequest={gestureTutorialReplay}
+            viewChangeNonce={viewRequest.nonce}
+            transformTool={transformTool}
             viewportBridge={viewportBridge}
+            dwellDuration={dwellDuration}
+            virtualHandMode={virtualHandMode}
           />
         }
       />
@@ -396,6 +629,11 @@ export function StudioEditor() {
             interactionController.cancelInteraction();
             editingToolBeforeOrbit.current = tool;
             setShapeTool(tool);
+          }}
+          transformTool={transformTool}
+          onTransformToolChange={(tool) => {
+            interactionController.cancelInteraction();
+            setTransformTool(tool);
           }}
           rimMode={effectiveRimMode}
           onRimModeChange={(mode) => {
@@ -418,8 +656,14 @@ export function StudioEditor() {
           validation={validation}
         />
         <section className="studio-center" aria-label="3D vase editor">
-          <VaseViewport
-            design={previewDesign}
+          <LiveVaseViewport
+            activeStep={activeStep}
+            baseInteractionActive={baseInteractionActive}
+            baseTutorialRequest={baseTutorialRequest}
+            clayResponse={clayResponse}
+            feedbackStore={baseFeedbackStore}
+            dwellDuration={dwellDuration}
+            handShapingRuntime={handShapingRuntime}
             localEditing={localEditing}
             autoRotate={autoRotate}
             orbitActive={cameraControlsActive && !gestureOrbitActive}
@@ -440,12 +684,20 @@ export function StudioEditor() {
             }}
             onView={requestView}
             createLocalDetailCommand={createLocalDetailCommand}
-            gestureHoveredHandle={gestureHoveredHandle}
+            gestureProjectedHover={gestureProjectedHover}
             gestureOrbitRequest={gestureOrbitRequest}
             interactionController={interactionController}
             onSelectRegion={handleSelectRegion}
             onSelectRing={selectRing}
             onCommit={commitCommand}
+            onClayResponseChange={setClayResponse}
+            onDwellDurationChange={setDwellDuration}
+            onHandShapingTurnOff={() =>
+              setHandShapingTurnOffRequest((nonce) => nonce + 1)
+            }
+            onHandShapingTurnOn={() =>
+              setGestureStartRequest((nonce) => nonce + 1)
+            }
             rimMode={effectiveRimMode}
             linkRimProportions={effectiveLinkRimProportions}
             selectedRimPointId={effectiveSelectedRimPointId}
@@ -456,11 +708,17 @@ export function StudioEditor() {
             profileAzimuth={profileAzimuth}
             reviewMode={activeStep === "review"}
             selectedProfilePointId={effectiveSelectedProfilePointId}
+            selectedBasePointId={selectedBasePointId}
             selectedRing={selectedRing}
             selectedSector={selectedSector}
+            onSelectBasePoint={setSelectedBasePointId}
             shapeTool={viewportTool}
+            transformTool={transformTool}
             viewRequest={viewRequest}
             viewportBridge={viewportBridge}
+            virtualHandMode={virtualHandMode}
+            onVirtualHandModeChange={setVirtualHandMode}
+            previewStore={viewportPreviewStore}
           />
           <div className="studio-bottom">
             {activeStep === "shape" && effectiveShapeTool === "profile" ? (
@@ -643,6 +901,28 @@ export function StudioEditor() {
           validation={validation}
         />
       </div>
+      <StudioWelcome
+        onChooseGestures={() => {
+          saveStudioInputChoice("gesture");
+          setShowWelcome(false);
+          setGestureStartRequest((current) => current + 1);
+        }}
+        onChoosePointer={() => {
+          saveStudioInputChoice("pointer");
+          setShowWelcome(false);
+        }}
+        open={showWelcome}
+      />
+      <GestureTutorial
+        onClose={() => setShowGestureTutorial(false)}
+        onReplay={(id) =>
+          setGestureTutorialReplay((current) => ({
+            id,
+            nonce: current.nonce + 1,
+          }))
+        }
+        open={showGestureTutorial}
+      />
     </main>
   );
 }
